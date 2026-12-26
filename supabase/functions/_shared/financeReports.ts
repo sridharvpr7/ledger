@@ -149,13 +149,19 @@ export async function evaluateBudgetAlertsForUser(
   monthKey: string,
   currency: string,
 ): Promise<string[]> {
-  const { data: prefs } = await supabase
+  const { data: prefs, error: prefsError } = await supabase
     .from('telegram_notification_preferences')
     .select('budget_alerts_enabled')
     .eq('user_id', userId)
     .maybeSingle();
 
-  if (prefs && prefs.budget_alerts_enabled === false) return [];
+  // Fail closed: a preference read failure must never send a notification.
+  if (prefsError) {
+    console.error('Unable to verify Telegram budget-alert preference:', prefsError.message);
+    return [];
+  }
+  // A missing row retains the documented default (enabled); an explicit opt-out is respected.
+  if (prefs?.budget_alerts_enabled === false) return [];
 
   const [y, m] = monthKey.split('-').map(Number);
   const start = new Date(Date.UTC(y, m - 1, 1)).toISOString();
