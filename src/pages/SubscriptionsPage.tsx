@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { Calendar as CalendarIcon, Plus, Power, Trash2 } from 'lucide-react';
+import { Calendar as CalendarIcon, Pencil, Plus, Power, Trash2 } from 'lucide-react';
 import { useLedger } from '../store/LedgerContext';
 import { formatDateShort, formatDayMonth, formatMoney } from '../lib/format';
 import { computeSubscriptionCosts } from '../lib/finance';
 import { CategoryIcon } from '../components/ui/CategoryIcon';
 import { Modal } from '../components/ui/Modal';
-import type { BillingCycle } from '../types/ledger';
+import type { BillingCycle, Subscription } from '../types/ledger';
 
 export function SubscriptionsPage({
   addOpen,
@@ -16,8 +16,16 @@ export function SubscriptionsPage({
   onOpenAdd: () => void;
   onCloseAdd: () => void;
 }) {
-  const { data, addSubscription, toggleSubscriptionStatus, deleteSubscription } = useLedger();
+  const {
+    data,
+    addSubscription,
+    updateSubscription,
+    toggleSubscriptionStatus,
+    deleteSubscription,
+  } = useLedger();
   const [tab, setTab] = useState<'active' | 'cancelled'>('active');
+  const [editingSub, setEditingSub] = useState<Subscription | null>(null);
+  const [editSubError, setEditSubError] = useState<string | null>(null);
 
   const [name, setName] = useState('');
   const [amount, setAmount] = useState('');
@@ -129,6 +137,18 @@ export function SubscriptionsPage({
                     </span>
                     <button
                       type="button"
+                      onClick={() => {
+                        setEditingSub(sub);
+                        setEditSubError(null);
+                      }}
+                      aria-label={`Edit ${sub.name}`}
+                      className="w-8 h-8 min-h-0 rounded-lg opacity-70 hover:opacity-100"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      <Pencil size={14} />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => toggleSubscriptionStatus(sub.id)}
                       aria-label={sub.status === 'active' ? `Cancel ${sub.name}` : `Reactivate ${sub.name}`}
                       title={sub.status === 'active' ? 'Cancel subscription' : 'Reactivate'}
@@ -196,6 +216,99 @@ export function SubscriptionsPage({
           </section>
         </div>
       </div>
+
+      <Modal
+        open={Boolean(editingSub)}
+        onClose={() => setEditingSub(null)}
+        title="Edit subscription"
+      >
+        {editingSub && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!editingSub.name.trim() || !Number.isFinite(editingSub.amount) || editingSub.amount <= 0) {
+                setEditSubError('Enter a valid name and positive amount.');
+                return;
+              }
+              updateSubscription(editingSub);
+              setEditingSub(null);
+            }}
+            className="space-y-4"
+          >
+            <div>
+              <label htmlFor="edit-sub-name" className="block text-[12px] mb-1.5" style={{ color: 'var(--muted)' }}>
+                Service name
+              </label>
+              <input
+                id="edit-sub-name"
+                type="text"
+                value={editingSub.name}
+                onChange={(e) => setEditingSub({ ...editingSub, name: e.target.value })}
+                className="ledger-field"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="edit-sub-amount" className="block text-[12px] mb-1.5" style={{ color: 'var(--muted)' }}>
+                  Amount ({currency})
+                </label>
+                <input
+                  id="edit-sub-amount"
+                  type="number"
+                  step="0.01"
+                  value={editingSub.amount}
+                  onChange={(e) => setEditingSub({ ...editingSub, amount: Number(e.target.value) })}
+                  className="ledger-field"
+                />
+              </div>
+              <div>
+                <label htmlFor="edit-sub-cycle" className="block text-[12px] mb-1.5" style={{ color: 'var(--muted)' }}>
+                  Billing cycle
+                </label>
+                <select
+                  id="edit-sub-cycle"
+                  value={editingSub.billingCycle}
+                  onChange={(e) =>
+                    setEditingSub({ ...editingSub, billingCycle: e.target.value as BillingCycle })
+                  }
+                  className="ledger-field"
+                >
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                  <option value="yearly">Yearly</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label htmlFor="edit-sub-date" className="block text-[12px] mb-1.5" style={{ color: 'var(--muted)' }}>
+                Next renewal date
+              </label>
+              <input
+                id="edit-sub-date"
+                type="date"
+                value={editingSub.nextRenewalDate}
+                onChange={(e) =>
+                  setEditingSub({ ...editingSub, nextRenewalDate: e.target.value })
+                }
+                className="ledger-field"
+              />
+            </div>
+            {editSubError && (
+              <p role="alert" className="text-[13px]" style={{ color: 'var(--neg)' }}>
+                {editSubError}
+              </p>
+            )}
+            <div className="flex gap-3">
+              <button type="button" onClick={() => setEditingSub(null)} className="ledger-btn-secondary flex-1">
+                Cancel
+              </button>
+              <button type="submit" className="ledger-btn-primary flex-1">
+                Save changes
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
 
       <Modal open={addOpen} onClose={onCloseAdd} title="Add subscription">
         <form onSubmit={handleAdd} className="space-y-4">

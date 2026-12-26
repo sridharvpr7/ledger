@@ -25,7 +25,7 @@ describe('LEDGER critical functionality tests', () => {
 
     // Sign out from Settings
     fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0]);
-    fireEvent.click(screen.getByRole('button', { name: /sign out/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /sign out/i }, { timeout: 10000 }));
 
     expect(screen.getByText('Welcome Back')).toBeInTheDocument();
 
@@ -44,33 +44,33 @@ describe('LEDGER critical functionality tests', () => {
     render(<App skipSplash />);
     fireEvent.click(screen.getByRole('button', { name: /explore demo/i }));
 
-    // Add income of 10,000 -> 2,48,550 + 10,000 = 2,58,550
+    // Add income of 10,000 -> 2,04,950 + 10,000 = 2,14,950
     fireEvent.click(screen.getByRole('button', { name: /add income/i }));
     fireEvent.change(screen.getByPlaceholderText('0'), { target: { value: '10000' } });
     fireEvent.change(screen.getByPlaceholderText('Description'), { target: { value: 'Freelance Bonus' } });
     fireEvent.click(screen.getByRole('button', { name: /save transaction/i }));
-    expect(screen.getByText('₹2,58,550')).toBeInTheDocument();
+    expect(screen.getByText('₹2,14,950')).toBeInTheDocument();
 
-    // Navigate to Transactions, edit Freelance Bonus from 10,000 to 15,000 -> 2,63,550
+    // Navigate to Transactions, edit Freelance Bonus from 10,000 to 15,000 -> 2,19,950
     fireEvent.click(screen.getAllByRole('button', { name: 'Transactions' })[0]);
     fireEvent.click(screen.getByRole('button', { name: 'Edit Freelance Bonus' }));
     fireEvent.change(screen.getByPlaceholderText('0'), { target: { value: '15000' } });
     fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
 
-    // Delete Freelance Bonus -> back to 2,48,550
+    // Delete Freelance Bonus -> back to 2,04,950
     fireEvent.click(screen.getByRole('button', { name: 'Delete Freelance Bonus' }));
     fireEvent.click(screen.getAllByRole('button', { name: 'Overview' })[0]);
-    expect(screen.getByText('₹2,48,550')).toBeInTheDocument();
+    expect(screen.getByText('₹2,04,950')).toBeInTheDocument();
 
     // Transfer between wallets preserves total balance
     fireEvent.click(screen.getAllByRole('button', { name: 'Wallets' })[0]);
     fireEvent.click(screen.getByRole('button', { name: /transfer between wallets/i }));
     fireEvent.change(screen.getByPlaceholderText('0'), { target: { value: '5000' } });
     fireEvent.click(screen.getByRole('button', { name: /complete transfer/i }));
-    expect(screen.getByText('₹2,48,550')).toBeInTheDocument();
+    expect(screen.getByText('₹2,04,950')).toBeInTheDocument();
   });
 
-  it('supports bills payment, loan repayment, and amount masking', () => {
+  it('supports bills payment, loan repayment, and amount masking', async () => {
     render(<App skipSplash />);
     fireEvent.click(screen.getByRole('button', { name: /explore demo/i }));
 
@@ -78,17 +78,17 @@ describe('LEDGER critical functionality tests', () => {
     fireEvent.click(screen.getByRole('button', { name: /hide amounts/i }));
     expect(screen.getAllByText('₹•••••').length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole('button', { name: /show amounts/i }));
-    expect(screen.getByText('₹2,48,550')).toBeInTheDocument();
+    expect(screen.getByText('₹2,04,950')).toBeInTheDocument();
 
     // Mark a bill paid
     fireEvent.click(screen.getAllByRole('button', { name: 'Bills & reminders' })[0]);
-    const payButtons = screen.getAllByRole('button', { name: /mark .* as paid/i });
+    const payButtons = await screen.findAllByRole('button', { name: /mark .* as paid/i }, { timeout: 10000 });
     expect(payButtons.length).toBeGreaterThan(0);
     fireEvent.click(payButtons[0]);
 
     // Record loan repayment
     fireEvent.click(screen.getAllByRole('button', { name: 'Loans & debts' })[0]);
-    const repayButtons = screen.getAllByRole('button', { name: /record repayment/i });
+    const repayButtons = await screen.findAllByRole('button', { name: /record repayment/i }, { timeout: 10000 });
     fireEvent.click(repayButtons[0]);
     fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '5000' } });
     fireEvent.click(screen.getByRole('button', { name: /confirm repayment/i }));
@@ -97,9 +97,13 @@ describe('LEDGER critical functionality tests', () => {
 
   it('exports JSON/CSV and validates backup restoration', () => {
     const dataset = createDemoDataset();
+    dataset.profile.pinHash = 'pbkdf2-sha256$210000$salt$digest';
+    dataset.profile.pinEnabled = true;
     const json = exportLedgerJSON(dataset);
     const restored = parseLedgerBackupJSON(json);
     expect(restored.profile.fullName).toBe(dataset.profile.fullName);
+    expect(restored.profile.pinHash).toBeUndefined();
+    expect(restored.profile.pinEnabled).toBe(false);
     expect(restored.transactions.length).toBe(dataset.transactions.length);
 
     // Partial backup without optional arrays still normalizes cleanly

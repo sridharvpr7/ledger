@@ -25,6 +25,7 @@ const {
 }));
 
 const testDataset = createBlankUserData({ id: 'user-receipt-1', email: 'u@example.com' });
+testDataset.wallets[0].balance = 1000;
 
 vi.mock('../lib/receiptScanner', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/receiptScanner')>();

@@ -148,7 +148,7 @@ describe('AI Receipt Category Resolution & Concurrency Safety', () => {
   });
 
   it('keeps receipt confirmation mandatory when passing resolved categoryId', () => {
-    const rcptConfirmIdx = webhookSrc.indexOf("if (action === 'rcpt_confirm' && targetId)");
+    const rcptConfirmIdx = webhookSrc.indexOf("action === 'rcpt_confirm'");
     const snippet = webhookSrc.slice(rcptConfirmIdx, rcptConfirmIdx + 4200);
     expect(snippet).toContain('confirm_telegram_receipt');
     expect(snippet).toContain('p_category_id:');
@@ -243,13 +243,13 @@ describe('Deleted Category Persistence & Synchronization', () => {
     expect(merged.categories.map((c) => c.id)).toEqual(['cat-keep']);
   });
 
-  it('supports renaming and deleting categories in CategoriesPage without reappearing', () => {
+  it('supports renaming and deleting categories in CategoriesPage without reappearing', async () => {
     localStorage.clear();
     render(<App skipSplash />);
     fireEvent.click(screen.getByRole('button', { name: /explore demo/i }));
     fireEvent.click(screen.getAllByRole('button', { name: 'Categories' })[0]);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Edit Bills' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit Bills' }, { timeout: 10000 }));
     const renameInput = screen.getByLabelText('Rename Bills');
     fireEvent.change(renameInput, { target: { value: 'Utilities' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save Bills' }));

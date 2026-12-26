@@ -13,6 +13,11 @@ export type BillingCycle = 'weekly' | 'monthly' | 'yearly';
 export type BillStatus = 'upcoming' | 'due_today' | 'overdue' | 'paid';
 export type LoanDirection = 'owed_by_me' | 'owed_to_me';
 export type InvestmentAssetType = 'mutual_fund' | 'stock' | 'gold' | 'fixed_deposit' | 'crypto' | 'other';
+export type LoanInterestPeriod = 'annual' | 'monthly';
+export type LoanCalculationMethod = 'reducing_balance' | 'flat' | 'zero_interest';
+export type LoanTxType = 'repayment' | 'interest' | 'adjustment' | 'disbursement';
+export type GoalTxType = 'contribution' | 'adjustment';
+export type NotificationKind = 'bill' | 'budget' | 'goal' | 'loan' | 'debt' | 'transaction' | 'system';
 
 export type AppRoute =
   | 'overview'
@@ -22,6 +27,7 @@ export type AppRoute =
   | 'wallets'
   | 'budgets'
   | 'goals'
+  | 'saving-challenges'
   | 'net-worth'
   | 'investments'
   | 'subscriptions'
@@ -52,7 +58,7 @@ export interface Profile {
   fullName: string;
   accountLabel: string;
   email: string;
-  avatarUrl?: string;
+  avatarUrl?: string | null;
   authProvider?: 'email' | 'google' | 'demo';
   appearance: ThemeMode;
   currency: CurrencyCode;
@@ -77,6 +83,9 @@ export interface Wallet {
   type: WalletType;
   currency: CurrencyCode;
   balance: number;
+  creditLimit?: number;
+  statementDay?: number;
+  dueDay?: number;
   color: string;
   icon: string;
   sortOrder: number;
@@ -105,13 +114,18 @@ export interface Transaction {
   isRecurring?: boolean;
   recurringInterval?: 'daily' | 'weekly' | 'monthly' | 'yearly';
   receiptName?: string;
+  financialRecordId?: string;
+  financialRecordKind?: 'bill' | 'loan' | 'challenge';
 }
 
 export interface Budget {
   id: string;
-  categoryId: string;
+  categoryId?: string;
+  isOverall?: boolean;
   amount: number;
   monthKey: string; // YYYY-MM
+  startDate?: string; // YYYY-MM-DD
+  endDate?: string; // YYYY-MM-DD
 }
 
 export interface Goal {
@@ -122,6 +136,21 @@ export interface Goal {
   targetAmount: number;
   currentAmount: number;
   targetDate?: string; // YYYY-MM-DD
+  description?: string;
+  imageUrl?: string;
+  appliedContributionIds?: string[];
+}
+
+export interface GoalTransaction {
+  id: string;
+  goalId: string;
+  walletId?: string;
+  type: GoalTxType;
+  amount: number;
+  note?: string;
+  previousBalance: number;
+  newBalance: number;
+  occurredAt: string;
 }
 
 export interface AssetLiability {
@@ -174,17 +203,39 @@ export interface Loan {
   direction: LoanDirection;
   totalAmount: number;
   remainingAmount: number;
+  interestRate?: number;
+  interestRatePeriod?: LoanInterestPeriod;
+  calculationMethod?: LoanCalculationMethod;
+  durationMonths?: number;
+  startDate?: string; // YYYY-MM-DD
+  nextPaymentDate?: string; // YYYY-MM-DD
+  description?: string;
   dueDate?: string;
   walletId?: string;
+}
+
+export interface LoanTransaction {
+  id: string;
+  loanId: string;
+  walletId?: string;
+  txType: LoanTxType;
+  amount: number;
+  principalAmount: number;
+  interestAmount: number;
+  remainingBalance: number;
+  description?: string;
+  occurredAt: string;
 }
 
 export interface AppNotification {
   id: string;
   title: string;
   body: string;
-  kind: 'bill' | 'budget' | 'system';
+  kind: NotificationKind;
   isRead: boolean;
   actionRoute?: AppRoute;
+  dedupeKey?: string;
+  entityId?: string;
   createdAt: string;
 }
 
@@ -294,11 +345,14 @@ export interface LedgerDataset {
   transactions: Transaction[];
   budgets: Budget[];
   goals: Goal[];
+  goalTransactions?: GoalTransaction[];
+  savingChallenges?: import('../lib/savingChallenges').SavingChallenge[];
   assetsLiabilities: AssetLiability[];
   investments: Investment[];
   subscriptions: Subscription[];
   bills: Bill[];
   loans: Loan[];
+  loanTransactions?: LoanTransaction[];
   notifications: AppNotification[];
   reminders: UserReminder[];
   pushSubscriptions: PushSubscriptionRecord[];

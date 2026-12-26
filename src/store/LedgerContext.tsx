@@ -1,4 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  buildNotificationRecord,
+  getBudgetThresholdCrossed,
+  getGoalMilestoneCrossed,
+  hasDuplicateNotification,
+  type NotificationDraft,
+} from '../lib/notifications';
+import { computeLoanRepaymentBreakdown } from '../lib/loanCalculator';
+import { computeBudgetProgress, computeOverallBudgetProgress } from '../lib/finance';
 import type {
   AppNotification,
   AppRoute,
@@ -7,9 +16,11 @@ import type {
   Budget,
   Category,
   Goal,
+  GoalTransaction,
   Investment,
   LedgerDataset,
   Loan,
+  LoanTransaction,
   Profile,
   ReceiptScanRecord,
   Subscription,
@@ -31,9 +42,14 @@ import {
   newUuid,
   runSupabaseSync,
   syncProfilePatch,
-  syncWalletBalance,
 } from '../lib/supabaseRepo';
 import { parseLedgerBackupJSON } from '../lib/backup';
+import {
+  computeDeleteTransactionDeltas,
+  computeTransactionWalletDeltas,
+  evaluateNegativeBalanceImpact,
+} from '../lib/balancePolicy';
+import { applyChallengeAction, type ChallengeAction } from '../lib/savingChallenges';
 import {
   buildWalletUpdatePayload,
   validateWalletInput,
@@ -45,8 +61,11 @@ import {
   computeTriggerTimestamp,
 } from '../lib/reminders';
 import { subscribeToWebPush, unsubscribeFromWebPush } from '../lib/pushNotifications';
+import { storageValueForMedia } from '../lib/mediaStorage';
+import { createPinVerifier, verifyPinVerifier } from '../lib/pinSecurity';
 import {
   enqueueOfflineMutation,
+  enqueueOfflineMutations,
   loadOfflineQueue,
   loadUserCache,
   mergeCloudWithPendingOffline,
@@ -57,6 +76,7 @@ export type AuthScreenMode = 'welcome' | 'login' | 'signup' | 'forgot';
 export type SessionMode = 'unauthenticated' | 'demo' | 'supabase';
 
 interface LedgerContextValue {
+  runSavingChallenge: (action: ChallengeAction) => Promise<void>;
   data: LedgerDataset;
   sessionMode: SessionMode;
   authScreen: AuthScreenMode;
@@ -66,7 +86,7 @@ interface LedgerContextValue {
   selectedMonth: string;
   setSelectedMonth: (monthKey: string) => void;
   isLocked: boolean;
-  unlockWithPin: (pin: string) => boolean;
+  unlockWithPin: (pin: string) => Promise<boolean>;
   unlockWithBiometrics: () => Promise<boolean>;
   loading: boolean;
   authRestoring: boolean;
@@ -85,15 +105,16 @@ interface LedgerContextValue {
   signOut: () => Promise<void>;
 
   // CRUD actions
-  addTransaction: (tx: Omit<Transaction, 'id'>) => void;
-  updateTransaction: (tx: Transaction) => void;
-  deleteTransaction: (id: string) => void;
+  addTransaction: (tx: Omit<Transaction, 'id'>, options?: { allowNegative?: boolean }) => void;
+  updateTransaction: (tx: Transaction, options?: { allowNegative?: boolean }) => void;
+  deleteTransaction: (id: string, options?: { allowNegative?: boolean }) => void;
   transferBetweenWallets: (params: {
     fromWalletId: string;
     toWalletId: string;
     amount: number;
     description?: string;
     occurredAt?: string;
+    allowNegative?: boolean;
   }) => { error?: string };
 
   addWallet: (wallet: Omit<Wallet, 'id' | 'sortOrder'>) => void;
@@ -101,10 +122,13 @@ interface LedgerContextValue {
   deleteWallet: (id: string) => void;
 
   upsertBudget: (budget: Omit<Budget, 'id'>) => void;
+  upsertOverallBudget: (params: { amount: number; monthKey: string; startDate?: string; endDate?: string }) => void;
+  updateBudget: (budget: Budget) => void;
   deleteBudget: (id: string) => void;
 
   addGoal: (goal: Omit<Goal, 'id'>) => void;
-  addMoneyToGoal: (goalId: string, amount: number, walletId?: string) => void;
+  updateGoal: (goal: Goal) => void;
+  addMoneyToGoal: (goalId: string, amount: number, walletId?: string, options?: { allowNegative?: boolean; note?: string }) => void;
   deleteGoal: (id: string) => void;
 
   addAssetLiability: (item: Omit<AssetLiability, 'id'>) => void;
@@ -115,15 +139,19 @@ interface LedgerContextValue {
   deleteInvestment: (id: string) => void;
 
   addSubscription: (sub: Omit<Subscription, 'id'>) => void;
+  updateSubscription: (sub: Subscription) => void;
   toggleSubscriptionStatus: (id: string) => void;
   deleteSubscription: (id: string) => void;
 
   addBill: (bill: Omit<Bill, 'id'>) => void;
-  markBillPaid: (id: string) => void;
+  updateBill: (bill: Bill) => boolean;
+  markBillPaid: (id: string, options?: { allowNegative?: boolean }) => void;
   deleteBill: (id: string) => void;
 
   addLoan: (loan: Omit<Loan, 'id'>) => void;
-  recordLoanRepayment: (loanId: string, amount: number) => void;
+  updateLoan: (loan: Loan) => boolean;
+  recordLoanRepayment: (loanId: string, amount: number, options?: { allowNegative?: boolean; description?: string }) => void;
+  recordLoanAdjustment: (loanId: string, txType: 'interest' | 'adjustment', amount: number, description?: string) => void;
   deleteLoan: (id: string) => void;
 
   addCategory: (cat: Omit<Category, 'id' | 'sortOrder'>) => void;
@@ -132,8 +160,10 @@ interface LedgerContextValue {
   deleteCategory: (id: string) => void;
   refreshFromCloud: () => Promise<void>;
 
+  pushNotification: (draft: NotificationDraft) => void;
   markNotificationRead: (id: string) => void;
   markAllNotificationsRead: () => void;
+  deleteNotification: (id: string) => void;
 
   // Reminders & Push
   addReminder: (
@@ -186,6 +216,96 @@ const LedgerContext = createContext<LedgerContextValue | null>(null);
 
 function makeId(_prefix: string): string {
   return newUuid();
+}
+
+function addMoney(balance: number, change: number): number {
+  return (Math.round(balance * 100) + Math.round(change * 100)) / 100;
+}
+
+function validTransaction(tx: Omit<Transaction, 'id'>, wallets: Wallet[]): boolean {
+  return Number.isFinite(tx.amount) && tx.amount > 0 && tx.amount <= 999999999999.99
+    && Number(tx.amount.toFixed(2)) === tx.amount
+    && wallets.some(w => w.id === tx.walletId)
+    && (tx.type !== 'transfer' || (tx.toWalletId !== tx.walletId
+      && wallets.some(w => w.id === tx.toWalletId)));
+}
+
+function transactionRow(tx: Transaction, userId: string, allowNegative = false) {
+  return {
+    id: tx.id, user_id: userId, type: tx.type, amount: tx.amount,
+    description: tx.description, category_id: tx.categoryId ?? null,
+    wallet_id: tx.walletId, to_wallet_id: tx.toWalletId ?? null,
+    occurred_at: tx.occurredAt, memo: tx.memo ?? null,
+    is_recurring: Boolean(tx.isRecurring), recurring_interval: tx.recurringInterval ?? null,
+    receipt_url: tx.receiptName ?? null,
+    ...(allowNegative ? { allow_negative: true } : {}),
+  };
+}
+
+function queueTransactionChange(
+  userId: string, tx: Transaction, operation: 'upsert' | 'delete',
+  online: boolean, onError: (message: string) => void, previous?: Transaction, allowNegative = false,
+) {
+  try {
+    const queuedAt = new Date().toISOString();
+    const mutations: Parameters<typeof enqueueOfflineMutations>[1] = [{
+      id: makeId('mutation'), table: 'ledger_transaction', operation,
+      payload: transactionRow(tx, userId, allowNegative),
+      ...(previous ? { expected: transactionRow(previous, userId) } : {}),
+      queuedAt,
+    }];
+    enqueueOfflineMutations(userId, mutations);
+    if (online) void flushOfflineQueue(userId).catch(err => onError(String(err)));
+    return true;
+  } catch (err) {
+    onError('Could not save pending changes on this device: ' + String(err));
+    return false;
+  }
+}
+
+function queueFinancialMutation(
+  userId: string, table: string, operation: 'upsert' | 'delete',
+  payload: Record<string, unknown>, online: boolean, onError: (message: string) => void,
+) {
+  try {
+    enqueueOfflineMutation(userId, {
+      id: makeId('mutation'), table, operation, payload,
+      ...(operation === 'delete' ? { match: { id: payload.id, user_id: userId } } : {}),
+      queuedAt: new Date().toISOString(),
+    });
+    if (online) void flushOfflineQueue(userId).catch(err => onError(String(err)));
+    return true;
+  } catch (err) {
+    onError('Could not save pending changes on this device: ' + String(err));
+    return false;
+  }
+}
+
+function billRow(bill: Bill, userId: string) {
+  return { id: bill.id, user_id: userId, name: bill.name, amount: bill.amount,
+    due_date: bill.dueDate, status: bill.status, reminder_days_before: bill.reminderDaysBefore,
+    category_id: bill.categoryId ?? null, wallet_id: bill.walletId ?? null, paid_at: bill.paidAt ?? null };
+}
+
+function loanRow(loan: Loan, userId: string) {
+  return {
+    id: loan.id,
+    user_id: userId,
+    name: loan.name,
+    counterparty: loan.counterparty,
+    direction: loan.direction,
+    total_amount: loan.totalAmount,
+    remaining_amount: loan.remainingAmount,
+    interest_rate: loan.interestRate ?? 0,
+    interest_rate_period: loan.interestRatePeriod ?? 'annual',
+    calculation_method: loan.calculationMethod ?? 'reducing_balance',
+    duration_months: loan.durationMonths ?? null,
+    start_date: loan.startDate ?? null,
+    next_payment_date: loan.nextPaymentDate ?? null,
+    description: loan.description ?? null,
+    due_date: loan.dueDate ?? null,
+    wallet_id: loan.walletId ?? null,
+  };
 }
 
 export function LedgerProvider({ children }: { children: React.ReactNode }) {
@@ -269,18 +389,18 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     const handleOnline = async () => {
       setIsOnline(true);
       if (sessionMode === 'supabase' && supabase && data.profile.id) {
-        const flushed = await flushOfflineQueue(data.profile.id);
-        if (flushed > 0) {
-          showToast(`Synced ${flushed} offline change(s) to cloud`, 'success');
-        }
         try {
+          const flushed = await flushOfflineQueue(data.profile.id);
+          if (flushed > 0) {
+            showToast(`Synced ${flushed} offline change(s) to cloud`, 'success');
+          }
           const remote = await fetchOrSeedUserDataset(
             data.profile.id,
             data.profile.email,
             data.profile.fullName,
           );
           setData((prev) => ({
-            ...remote,
+            ...mergeCloudWithPendingOffline(remote, prev, loadOfflineQueue(data.profile.id)),
             profile: { ...remote.profile, authProvider: prev.profile.authProvider },
           }));
         } catch {
@@ -299,6 +419,25 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('offline', handleOffline);
     };
   }, [data.profile.email, data.profile.fullName, data.profile.id, sessionMode, showToast]);
+
+  // Retry persisted writes after transient failures, with a bounded delay.
+  useEffect(() => {
+    if (sessionMode !== 'supabase' || !isOnline || !data.profile.id) return;
+    let stopped = false;
+    let delay = 15000;
+    let timer: ReturnType<typeof setTimeout>;
+    const retry = async () => {
+      try {
+        if (loadOfflineQueue(data.profile.id).length) await flushOfflineQueue(data.profile.id);
+        delay = 15000;
+      } catch {
+        delay = Math.min(delay * 2, 300000);
+      }
+      if (!stopped) timer = setTimeout(retry, delay);
+    };
+    timer = setTimeout(retry, delay);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [sessionMode, isOnline, data.profile.id]);
 
   // Parse OAuth callback error params (e.g. cancelled Google login)
   useEffect(() => {
@@ -343,7 +482,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const avatarFromOAuth = user.user_metadata?.avatar_url as string | undefined;
 
       try {
-        await flushOfflineQueue(user.id);
+        try {
+          await flushOfflineQueue(user.id);
+        } catch (err) {
+          showToast('Pending changes could not sync: ' + String(err), 'error');
+        }
         const remote = await fetchOrSeedUserDataset(
           user.id,
           user.email ?? '',
@@ -420,13 +563,16 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
             data.profile.email,
             data.profile.fullName,
           );
-          setData((prev) => ({
-            ...remote,
-            categories: remote.categories.filter(
-              (c) => !pendingDeletedCategoryIdsRef.current.has(c.id),
-            ),
-            profile: { ...remote.profile, authProvider: prev.profile.authProvider },
-          }));
+          setData((prev) => {
+            const merged = mergeCloudWithPendingOffline(remote, prev, loadOfflineQueue(userId));
+            return {
+              ...merged,
+              categories: merged.categories.filter(
+                (c) => !pendingDeletedCategoryIdsRef.current.has(c.id),
+              ),
+              profile: { ...remote.profile, authProvider: prev.profile.authProvider },
+            };
+          });
         } catch {
           // ignore transient realtime refresh errors
         }
@@ -648,198 +794,157 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     showToast('Signed out', 'info');
   }, [showToast]);
 
-  const unlockWithPin = useCallback(
-    (pin: string) => {
-      if (!data.profile.pinHash || data.profile.pinHash === pin) {
-        setIsLocked(false);
-        return true;
+  const unlockWithPin = useCallback(async (pin: string) => {
+    const storedVerifier = data.profile.pinHash;
+    if (!storedVerifier) return false;
+    try {
+      const result = await verifyPinVerifier(pin, storedVerifier);
+      if (!result.valid) return false;
+      if (result.needsUpgrade) {
+        const upgraded = await createPinVerifier(pin);
+        setData((prev) => ({ ...prev, profile: { ...prev.profile, pinHash: upgraded } }));
+        if (sessionMode === 'supabase' && supabase) {
+          syncProfilePatch(data.profile.id, { pinHash: upgraded }, () => undefined);
+        }
       }
-      return false;
-    },
-    [data.profile.pinHash],
-  );
-
-  const unlockWithBiometrics = useCallback(async () => {
-    if (typeof window !== 'undefined' && 'PublicKeyCredential' in window) {
       setIsLocked(false);
       return true;
+    } catch {
+      return false;
     }
-    showToast('Biometrics unavailable in this browser. Please enter your PIN.', 'error');
+  }, [data.profile.id, data.profile.pinHash, sessionMode]);
+
+  const unlockWithBiometrics = useCallback(async () => {
+    showToast('Passkey verification is not configured. Please enter your PIN.', 'error');
     return false;
   }, [showToast]);
 
   // Transactions
   const addTransaction = useCallback(
-    (tx: Omit<Transaction, 'id'>) => {
+    (tx: Omit<Transaction, 'id'>, options?: { allowNegative?: boolean }) => {
+      if (!validTransaction(tx, data.wallets)) {
+        showToast('Enter a valid amount and select existing wallets.', 'error');
+        return;
+      }
+      const impact = evaluateNegativeBalanceImpact(
+        data.wallets,
+        computeTransactionWalletDeltas(tx),
+      );
+      if (impact.requiresConfirmation && !options?.allowNegative) {
+        showToast('Negative balance confirmation required.', 'error');
+        return;
+      }
       const id = makeId('tx');
       const updatedWallets = data.wallets.map((w) => {
         if (tx.type === 'income' && w.id === tx.walletId) {
-          return { ...w, balance: w.balance + tx.amount };
+          return { ...w, balance: addMoney(w.balance, tx.amount) };
         }
         if (tx.type === 'expense' && w.id === tx.walletId) {
-          return { ...w, balance: w.balance - tx.amount };
+          return { ...w, balance: addMoney(w.balance, -tx.amount) };
         }
         if (tx.type === 'transfer') {
-          if (w.id === tx.walletId) return { ...w, balance: w.balance - tx.amount };
-          if (w.id === tx.toWalletId) return { ...w, balance: w.balance + tx.amount };
+          if (w.id === tx.walletId) return { ...w, balance: addMoney(w.balance, -tx.amount) };
+          if (w.id === tx.toWalletId) return { ...w, balance: addMoney(w.balance, tx.amount) };
         }
         return w;
       });
+      if (sessionMode === 'supabase' && supabase && !queueTransactionChange(data.profile.id, { ...tx, id }, 'upsert',
+        isOnline, msg => showToast('Sync error: ' + msg, 'error'), undefined, Boolean(options?.allowNegative))) return;
       setData((prev) => ({
         ...prev,
         wallets: updatedWallets,
         transactions: [{ ...tx, id }, ...prev.transactions],
       }));
       showToast('Transaction added', 'success');
-      if (sessionMode === 'supabase' && supabase) {
-        const userId = data.profile.id;
-        const txPayload = {
-          id,
-          user_id: userId,
-          type: tx.type,
-          amount: tx.amount,
-          description: tx.description,
-          category_id: tx.categoryId ?? null,
-          wallet_id: tx.walletId,
-          to_wallet_id: tx.toWalletId ?? null,
-          occurred_at: tx.occurredAt,
-          memo: tx.memo ?? null,
-          is_recurring: Boolean(tx.isRecurring),
-          recurring_interval: tx.recurringInterval ?? null,
-          receipt_url: tx.receiptName ?? null,
-        };
-        if (!isOnline) {
-          enqueueOfflineMutation(userId, {
-            id: `tx-upsert-${id}`,
-            table: 'transactions',
-            operation: 'upsert',
-            payload: txPayload,
-            queuedAt: new Date().toISOString(),
-          });
-          for (const w of updatedWallets) {
-            if (w.id === tx.walletId || w.id === tx.toWalletId) {
-              enqueueOfflineMutation(userId, {
-                id: `wal-bal-${w.id}`,
-                table: 'wallets',
-                operation: 'update',
-                payload: { balance: w.balance },
-                match: { id: w.id, user_id: userId },
-                queuedAt: new Date().toISOString(),
-              });
-            }
-          }
-          return;
-        }
-        const onErr = (msg: string) => showToast(`Sync error: ${msg}`, 'error');
-        void runSupabaseSync(supabase.from('transactions').upsert(txPayload), onErr);
-        for (const w of updatedWallets) {
-          if (w.id === tx.walletId || w.id === tx.toWalletId) {
-            syncWalletBalance(userId, w.id, w.balance, onErr);
-          }
-        }
-      }
     },
     [data.profile.id, data.wallets, isOnline, sessionMode, showToast],
   );
 
   const updateTransaction = useCallback(
-    (updated: Transaction) => {
+    (updated: Transaction, options?: { allowNegative?: boolean }) => {
       const old = data.transactions.find((t) => t.id === updated.id);
+      if (old?.financialRecordId) {
+        showToast('Linked payments cannot be edited until reversal is available.', 'error');
+        return;
+      }
+      if (!old || !validTransaction(updated, data.wallets)) {
+        showToast('Could not update this transaction. Check the amount and wallets.', 'error');
+        return;
+      }
+      const impact = evaluateNegativeBalanceImpact(
+        data.wallets,
+        computeTransactionWalletDeltas(updated, old),
+      );
+      if (impact.requiresConfirmation && !options?.allowNegative) {
+        showToast('Negative balance confirmation required.', 'error');
+        return;
+      }
       let updatedWallets = data.wallets;
       if (old) {
         updatedWallets = data.wallets.map((w) => {
           let bal = w.balance;
-          if (old.type === 'income' && w.id === old.walletId) bal -= old.amount;
-          if (old.type === 'expense' && w.id === old.walletId) bal += old.amount;
+          if (old.type === 'income' && w.id === old.walletId) bal = addMoney(bal, -old.amount);
+          if (old.type === 'expense' && w.id === old.walletId) bal = addMoney(bal, old.amount);
           if (old.type === 'transfer') {
-            if (w.id === old.walletId) bal += old.amount;
-            if (w.id === old.toWalletId) bal -= old.amount;
+            if (w.id === old.walletId) bal = addMoney(bal, old.amount);
+            if (w.id === old.toWalletId) bal = addMoney(bal, -old.amount);
           }
-          if (updated.type === 'income' && w.id === updated.walletId) bal += updated.amount;
-          if (updated.type === 'expense' && w.id === updated.walletId) bal -= updated.amount;
+          if (updated.type === 'income' && w.id === updated.walletId) bal = addMoney(bal, updated.amount);
+          if (updated.type === 'expense' && w.id === updated.walletId) bal = addMoney(bal, -updated.amount);
           if (updated.type === 'transfer') {
-            if (w.id === updated.walletId) bal -= updated.amount;
-            if (w.id === updated.toWalletId) bal += updated.amount;
+            if (w.id === updated.walletId) bal = addMoney(bal, -updated.amount);
+            if (w.id === updated.toWalletId) bal = addMoney(bal, updated.amount);
           }
           return { ...w, balance: bal };
         });
       }
+      if (sessionMode === 'supabase' && supabase && !queueTransactionChange(data.profile.id, updated, 'upsert',
+        isOnline, msg => showToast('Sync error: ' + msg, 'error'), old, Boolean(options?.allowNegative))) return;
       setData((prev) => ({
         ...prev,
         wallets: updatedWallets,
         transactions: prev.transactions.map((t) => (t.id === updated.id ? updated : t)),
       }));
       showToast('Transaction updated', 'success');
-      if (sessionMode === 'supabase' && supabase) {
-        const userId = data.profile.id;
-        const onErr = (msg: string) => showToast(`Sync error: ${msg}`, 'error');
-        void runSupabaseSync(
-          supabase
-            .from('transactions')
-            .update({
-              type: updated.type,
-              amount: updated.amount,
-              description: updated.description,
-              category_id: updated.categoryId ?? null,
-              wallet_id: updated.walletId,
-              to_wallet_id: updated.toWalletId ?? null,
-              occurred_at: updated.occurredAt,
-              memo: updated.memo ?? null,
-              is_recurring: Boolean(updated.isRecurring),
-              recurring_interval: updated.recurringInterval ?? null,
-              receipt_url: updated.receiptName ?? null,
-            })
-            .eq('id', updated.id)
-            .eq('user_id', userId),
-          onErr,
-        );
-        const affectedIds = new Set(
-          [old?.walletId, old?.toWalletId, updated.walletId, updated.toWalletId].filter(Boolean),
-        );
-        for (const w of updatedWallets) {
-          if (affectedIds.has(w.id)) {
-            syncWalletBalance(userId, w.id, w.balance, onErr);
-          }
-        }
-      }
     },
-    [data.profile.id, data.transactions, data.wallets, sessionMode, showToast],
+    [data.profile.id, data.transactions, data.wallets, isOnline, sessionMode, showToast],
   );
 
   const deleteTransaction = useCallback(
-    (id: string) => {
+    (id: string, options?: { allowNegative?: boolean }) => {
       const target = data.transactions.find((t) => t.id === id);
       if (!target) return;
+      if (target.financialRecordId) {
+        showToast('Linked payments cannot be deleted until reversal is available.', 'error');
+        return;
+      }
+      const impact = evaluateNegativeBalanceImpact(
+        data.wallets,
+        computeDeleteTransactionDeltas(target),
+      );
+      if (impact.requiresConfirmation && !options?.allowNegative) {
+        showToast('Negative balance confirmation required.', 'error');
+        return;
+      }
       const updatedWallets = data.wallets.map((w) => {
-        if (target.type === 'income' && w.id === target.walletId) return { ...w, balance: w.balance - target.amount };
-        if (target.type === 'expense' && w.id === target.walletId) return { ...w, balance: w.balance + target.amount };
+        if (target.type === 'income' && w.id === target.walletId) return { ...w, balance: addMoney(w.balance, -target.amount) };
+        if (target.type === 'expense' && w.id === target.walletId) return { ...w, balance: addMoney(w.balance, target.amount) };
         if (target.type === 'transfer') {
-          if (w.id === target.walletId) return { ...w, balance: w.balance + target.amount };
-          if (w.id === target.toWalletId) return { ...w, balance: w.balance - target.amount };
+          if (w.id === target.walletId) return { ...w, balance: addMoney(w.balance, target.amount) };
+          if (w.id === target.toWalletId) return { ...w, balance: addMoney(w.balance, -target.amount) };
         }
         return w;
       });
+      if (sessionMode === 'supabase' && supabase && !queueTransactionChange(data.profile.id, target, 'delete',
+        isOnline, msg => showToast('Sync error: ' + msg, 'error'), target, Boolean(options?.allowNegative))) return;
       setData((prev) => ({
         ...prev,
         wallets: updatedWallets,
         transactions: prev.transactions.filter((t) => t.id !== id),
       }));
       showToast('Transaction deleted', 'info');
-      if (sessionMode === 'supabase' && supabase) {
-        const userId = data.profile.id;
-        const onErr = (msg: string) => showToast(`Sync error: ${msg}`, 'error');
-        void runSupabaseSync(
-          supabase.from('transactions').delete().eq('id', id).eq('user_id', userId),
-          onErr,
-        );
-        for (const w of updatedWallets) {
-          if (w.id === target.walletId || w.id === target.toWalletId) {
-            syncWalletBalance(userId, w.id, w.balance, onErr);
-          }
-        }
-      }
     },
-    [data.profile.id, data.transactions, data.wallets, sessionMode, showToast],
+    [data.profile.id, data.transactions, data.wallets, isOnline, sessionMode, showToast],
   );
 
   const transferBetweenWallets = useCallback(
@@ -849,75 +954,37 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       amount,
       description = 'Wallet transfer',
       occurredAt = new Date().toISOString(),
+      allowNegative = false,
     }: {
       fromWalletId: string;
       toWalletId: string;
       amount: number;
       description?: string;
       occurredAt?: string;
+      allowNegative?: boolean;
     }): { error?: string } => {
       if (amount <= 0) return { error: 'Enter an amount greater than zero.' };
       if (fromWalletId === toWalletId) return { error: 'Source and destination wallets must be different.' };
 
-      if (sessionMode === 'supabase' && supabase) {
-        const tempId = makeId('tx');
-        supabase
-          .rpc('transfer_between_wallets', {
-            p_from_wallet_id: fromWalletId,
-            p_to_wallet_id: toWalletId,
-            p_amount: amount,
-            p_description: description,
-            p_occurred_at: occurredAt,
-          })
-          .then(({ data: remoteTxId, error }) => {
-            if (error) {
-              showToast(`Transfer sync error: ${error.message}`, 'error');
-            } else if (typeof remoteTxId === 'string') {
-              setData((prev) => ({
-                ...prev,
-                transactions: prev.transactions.map((t) =>
-                  t.id === tempId ? { ...t, id: remoteTxId } : t,
-                ),
-              }));
-            }
-          });
-        setData((prev) => ({
-          ...prev,
-          wallets: prev.wallets.map((w) =>
-            w.id === fromWalletId
-              ? { ...w, balance: w.balance - amount }
-              : w.id === toWalletId
-                ? { ...w, balance: w.balance + amount }
-                : w,
-          ),
-          transactions: [
-            {
-              id: tempId,
-              type: 'transfer',
-              amount,
-              description,
-              walletId: fromWalletId,
-              toWalletId,
-              occurredAt,
-            },
-            ...prev.transactions,
-          ],
-        }));
-        showToast('Transfer completed', 'success');
-        return {};
+      if (!data.wallets.some(w => w.id === fromWalletId) || !data.wallets.some(w => w.id === toWalletId)) {
+        return { error: 'Select two existing wallets.' };
       }
+      if (!Number.isFinite(amount)) return { error: 'Enter a valid amount.' };
 
-      addTransaction({
-        type: 'transfer',
-        amount,
-        description,
-        walletId: fromWalletId,
-        toWalletId,
-        occurredAt,
-      });
+      addTransaction(
+        {
+          type: 'transfer',
+          amount,
+          description,
+          walletId: fromWalletId,
+          toWalletId,
+          occurredAt,
+        },
+        { allowNegative },
+      );
       return {};
     },
-    [addTransaction, sessionMode, showToast],
+    [addTransaction, data.profile.id, data.wallets, isOnline, sessionMode, showToast],
   );
 
   // Wallets
@@ -931,20 +998,28 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       }));
       showToast(`Wallet "${wallet.name}" added`, 'success');
       if (sessionMode === 'supabase' && supabase) {
-        void runSupabaseSync(
-          supabase.from('wallets').insert({
+        try {
+          enqueueOfflineMutation(data.profile.id, {
+            id: makeId('mutation'), table: 'wallets', operation: 'upsert',
+            payload: {
             id,
             user_id: data.profile.id,
             name: wallet.name,
             type: wallet.type,
             currency: wallet.currency,
             balance: wallet.balance,
+            ...(wallet.creditLimit !== undefined ? { credit_limit: wallet.creditLimit } : {}),
+            ...(wallet.statementDay !== undefined ? { statement_day: wallet.statementDay } : {}),
+            ...(wallet.dueDay !== undefined ? { due_day: wallet.dueDay } : {}),
             color: wallet.color,
             icon: wallet.icon,
             sort_order: sortOrder,
-          }),
-          (msg) => showToast(`Sync error: ${msg}`, 'error'),
-        );
+            }, queuedAt: new Date().toISOString(),
+          });
+          if (isOnline) void flushOfflineQueue(data.profile.id).catch(err => showToast(String(err), 'error'));
+        } catch (err) {
+          showToast('Could not save pending wallet: ' + String(err), 'error');
+        }
       }
     },
     [data.profile.id, data.wallets.length, sessionMode, showToast],
@@ -958,6 +1033,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         showToast(msg, 'error');
         return { error: msg };
       }
+      if (data.savingChallenges?.some(c => c.walletId === wallet.id && c.currency !== wallet.currency)) {
+        const error = 'A challenge savings wallet must keep its original currency.';
+        showToast(error, 'error');
+        return { error };
+      }
 
       const hasTransactions = walletHasTransactions(wallet.id, data.transactions);
       const validation = validateWalletInput({
@@ -967,6 +1047,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         icon: wallet.icon,
         color: wallet.color,
         balanceInput: wallet.balance,
+        creditLimitInput: wallet.type === 'credit_card' ? wallet.creditLimit : undefined,
+        statementDayInput: wallet.type === 'credit_card' ? wallet.statementDay : undefined,
+        dueDayInput: wallet.type === 'credit_card' ? wallet.dueDay : undefined,
         allowBalanceEdit: !hasTransactions,
         existingWallets: data.wallets,
       });
@@ -986,6 +1069,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         icon: validation.icon,
         color: validation.color,
         balance: hasTransactions ? existing.balance : (validation.balance ?? existing.balance),
+        creditLimit: validation.type === 'credit_card' ? validation.creditLimit : undefined,
+        statementDay: validation.type === 'credit_card' ? validation.statementDay : undefined,
+        dueDay: validation.type === 'credit_card' ? validation.dueDay : undefined,
       };
 
       const payload = buildWalletUpdatePayload(nextWallet, hasTransactions);
@@ -1021,7 +1107,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
             .update(payload)
             .eq('id', existing.id)
             .eq('user_id', userId)
-            .select('id, name, type, currency, balance, color, icon, sort_order')
+            .select('*')
             .maybeSingle();
 
           if (error || !updatedRow) {
@@ -1036,6 +1122,15 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
             type: updatedRow.type as Wallet['type'],
             currency: updatedRow.currency as Wallet['currency'],
             balance: Number(updatedRow.balance),
+            ...(updatedRow.credit_limit !== null && updatedRow.credit_limit !== undefined
+              ? { creditLimit: Number(updatedRow.credit_limit) }
+              : {}),
+            ...(updatedRow.statement_day !== null && updatedRow.statement_day !== undefined
+              ? { statementDay: Number(updatedRow.statement_day) }
+              : {}),
+            ...(updatedRow.due_day !== null && updatedRow.due_day !== undefined
+              ? { dueDay: Number(updatedRow.due_day) }
+              : {}),
             color: String(updatedRow.color),
             icon: String(updatedRow.icon),
             sortOrder: Number(updatedRow.sort_order),
@@ -1053,8 +1148,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
               data.profile.fullName,
             );
             setData((prev) => ({
-              ...remote,
-              categories: remote.categories.filter(
+              ...mergeCloudWithPendingOffline(remote, prev, loadOfflineQueue(userId)),
+              categories: mergeCloudWithPendingOffline(remote, prev, loadOfflineQueue(userId)).categories.filter(
                 (c) => !pendingDeletedCategoryIdsRef.current.has(c.id),
               ),
               profile: { ...remote.profile, authProvider: prev.profile.authProvider },
@@ -1085,6 +1180,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       data.profile.id,
       data.transactions,
       data.wallets,
+      data.savingChallenges,
       isOnline,
       sessionMode,
       showToast,
@@ -1093,26 +1189,39 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
 
   const deleteWallet = useCallback(
     (id: string) => {
+      if (data.savingChallenges?.some(c => c.walletId === id)) {
+        showToast('Wallet belongs to a savings challenge and cannot be deleted.', 'error');
+        return;
+      }
+      if (walletHasTransactions(id, data.transactions)) {
+        showToast('Wallet has transactions and cannot be deleted.', 'error');
+        return;
+      }
       setData((prev) => ({
         ...prev,
         wallets: prev.wallets.filter((w) => w.id !== id),
       }));
       showToast('Wallet removed', 'info');
       if (sessionMode === 'supabase' && supabase) {
-        void runSupabaseSync(
-          supabase.from('wallets').delete().eq('id', id).eq('user_id', data.profile.id),
-          (msg) => showToast(`Sync error: ${msg}`, 'error'),
-        );
+        try {
+          enqueueOfflineMutation(data.profile.id, {
+            id: makeId('mutation'), table: 'wallets', operation: 'delete', payload: {},
+            match: { id, user_id: data.profile.id }, queuedAt: new Date().toISOString(),
+          });
+          if (isOnline) void flushOfflineQueue(data.profile.id).catch(err => showToast(String(err), 'error'));
+        } catch (err) {
+          showToast('Could not save pending wallet deletion: ' + String(err), 'error');
+        }
       }
     },
-    [data.profile.id, sessionMode, showToast],
+    [data.profile.id, data.transactions, data.savingChallenges, isOnline, sessionMode, showToast],
   );
 
   // Budgets
   const upsertBudget = useCallback(
     (budget: Omit<Budget, 'id'>) => {
       const existing = data.budgets.find(
-        (b) => b.categoryId === budget.categoryId && b.monthKey === budget.monthKey,
+        (b) => !b.isOverall && b.categoryId === budget.categoryId && b.monthKey === budget.monthKey,
       );
       const id = existing ? existing.id : makeId('bud');
       setData((prev) => {
@@ -1120,13 +1229,15 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
           return {
             ...prev,
             budgets: prev.budgets.map((b) =>
-              b.id === existing.id ? { ...b, amount: budget.amount } : b,
+              b.id === existing.id
+                ? { ...b, amount: budget.amount, startDate: budget.startDate, endDate: budget.endDate }
+                : b,
             ),
           };
         }
         return {
           ...prev,
-          budgets: [...prev.budgets, { ...budget, id }],
+          budgets: [...prev.budgets, { ...budget, id, isOverall: false }],
         };
       });
       showToast('Budget saved', 'success');
@@ -1136,9 +1247,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
             {
               id,
               user_id: data.profile.id,
-              category_id: budget.categoryId,
+              category_id: budget.categoryId ?? null,
+              is_overall: false,
               amount: budget.amount,
               month_key: budget.monthKey,
+              start_date: budget.startDate ?? null,
+              end_date: budget.endDate ?? null,
             },
             { onConflict: 'user_id,category_id,month_key' },
           ),
@@ -1147,6 +1261,79 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [data.budgets, data.profile.id, sessionMode, showToast],
+  );
+
+  const upsertOverallBudget = useCallback(
+    (params: { amount: number; monthKey: string; startDate?: string; endDate?: string }) => {
+      if (!Number.isFinite(params.amount) || params.amount <= 0) return;
+      const existing = data.budgets.find(
+        (b) => (b.isOverall || !b.categoryId) && b.monthKey === params.monthKey,
+      );
+      const id = existing ? existing.id : makeId('bud');
+      const next: Budget = {
+        id,
+        isOverall: true,
+        amount: Math.round(params.amount * 100) / 100,
+        monthKey: params.monthKey,
+        startDate: params.startDate,
+        endDate: params.endDate,
+      };
+      setData((prev) => ({
+        ...prev,
+        budgets: existing
+          ? prev.budgets.map((b) => (b.id === existing.id ? next : b))
+          : [...prev.budgets, next],
+      }));
+      showToast('Overall monthly budget saved', 'success');
+      if (sessionMode === 'supabase' && supabase) {
+        const row = {
+          id,
+          user_id: data.profile.id,
+          category_id: null,
+          is_overall: true,
+          amount: next.amount,
+          month_key: next.monthKey,
+          start_date: next.startDate ?? null,
+          end_date: next.endDate ?? null,
+        };
+        void runSupabaseSync(
+          existing
+            ? supabase.from('budgets').update(row).eq('id', existing.id).eq('user_id', data.profile.id)
+            : supabase.from('budgets').insert(row),
+          (msg) => showToast(`Sync error: ${msg}`, 'error'),
+        );
+      }
+    },
+    [data.budgets, data.profile.id, sessionMode, showToast],
+  );
+
+  const updateBudget = useCallback(
+    (budget: Budget) => {
+      if (!Number.isFinite(budget.amount) || budget.amount <= 0) return;
+      setData((prev) => ({
+        ...prev,
+        budgets: prev.budgets.map((b) => (b.id === budget.id ? budget : b)),
+      }));
+      showToast('Budget updated', 'success');
+      if (sessionMode === 'supabase' && supabase) {
+        void runSupabaseSync(
+          supabase
+            .from('budgets')
+            .update({
+              category_id: budget.isOverall ? null : (budget.categoryId ?? null),
+              is_overall: Boolean(budget.isOverall),
+              amount: budget.amount,
+              month_key: budget.monthKey,
+              start_date: budget.startDate ?? null,
+              end_date: budget.endDate ?? null,
+            })
+            .eq('id', budget.id)
+            .eq('user_id', data.profile.id),
+          (msg) => showToast(`Sync error: ${msg}`, 'error'),
+        );
+      }
+    },
+    [data.profile.id, sessionMode, showToast],
   );
 
   const deleteBudget = useCallback(
@@ -1167,20 +1354,45 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const addGoal = useCallback(
     (goal: Omit<Goal, 'id'>) => {
       const id = makeId('goal');
+      if (sessionMode === 'supabase' && supabase && !queueFinancialMutation(data.profile.id, 'goals', 'upsert', {
+        id, user_id: data.profile.id, name: goal.name, icon: goal.icon, color: goal.color,
+        target_amount: goal.targetAmount, current_amount: goal.currentAmount, target_date: goal.targetDate ?? null,
+        image_url: storageValueForMedia(goal.imageUrl) ?? null, description: goal.description ?? null,
+      }, isOnline, msg => showToast(`Sync error: ${msg}`, 'error'))) return;
       setData((prev) => ({ ...prev, goals: [...prev.goals, { ...goal, id }] }));
       showToast(`Goal "${goal.name}" created`, 'success');
+    },
+    [data.profile.id, isOnline, sessionMode, showToast],
+  );
+
+  const updateGoal = useCallback(
+    (goal: Goal) => {
+      if (!goal.name.trim() || !Number.isFinite(goal.targetAmount) || goal.targetAmount <= 0) return;
+      const clean: Goal = {
+        ...goal,
+        name: goal.name.trim(),
+        description: goal.description?.trim() || undefined,
+      };
+      setData((prev) => ({
+        ...prev,
+        goals: prev.goals.map((g) => (g.id === clean.id ? clean : g)),
+      }));
+      showToast('Goal updated', 'success');
       if (sessionMode === 'supabase' && supabase) {
         void runSupabaseSync(
-          supabase.from('goals').insert({
-            id,
-            user_id: data.profile.id,
-            name: goal.name,
-            icon: goal.icon,
-            color: goal.color,
-            target_amount: goal.targetAmount,
-            current_amount: goal.currentAmount,
-            target_date: goal.targetDate ?? null,
-          }),
+          supabase
+            .from('goals')
+            .update({
+              name: clean.name,
+              icon: clean.icon,
+              color: clean.color,
+              target_amount: clean.targetAmount,
+              target_date: clean.targetDate ?? null,
+              description: clean.description ?? null,
+              image_url: storageValueForMedia(clean.imageUrl) ?? null,
+            })
+            .eq('id', clean.id)
+            .eq('user_id', data.profile.id),
           (msg) => showToast(`Sync error: ${msg}`, 'error'),
         );
       }
@@ -1189,52 +1401,109 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   );
 
   const addMoneyToGoal = useCallback(
-    (goalId: string, amount: number, walletId?: string) => {
-      if (amount <= 0) return;
+    (
+      goalId: string,
+      amount: number,
+      walletId?: string,
+      options?: { allowNegative?: boolean; note?: string },
+    ) => {
+      if (!Number.isFinite(amount) || amount <= 0 || Number(amount.toFixed(2)) !== amount) return;
       const targetGoal = data.goals.find((g) => g.id === goalId);
       const targetWallet = walletId ? data.wallets.find((w) => w.id === walletId) : undefined;
-      setData((prev) => ({
-        ...prev,
-        goals: prev.goals.map((g) =>
-          g.id === goalId ? { ...g, currentAmount: g.currentAmount + amount } : g,
-        ),
-        wallets: walletId
-          ? prev.wallets.map((w) =>
-              w.id === walletId ? { ...w, balance: w.balance - amount } : w,
-            )
-          : prev.wallets,
-      }));
-      showToast('Contribution added to goal', 'success');
-      if (sessionMode === 'supabase' && supabase && targetGoal) {
-        const onErr = (msg: string) => showToast(`Sync error: ${msg}`, 'error');
-        void runSupabaseSync(
-          supabase
-            .from('goals')
-            .update({ current_amount: targetGoal.currentAmount + amount })
-            .eq('id', goalId)
-            .eq('user_id', data.profile.id),
-          onErr,
-        );
-        if (targetWallet) {
-          syncWalletBalance(data.profile.id, targetWallet.id, targetWallet.balance - amount, onErr);
+      if (!targetGoal || (walletId && !targetWallet)) return;
+      if (walletId) {
+        const impact = evaluateNegativeBalanceImpact(data.wallets, [
+          { walletId, delta: -amount },
+        ]);
+        if (impact.requiresConfirmation && !options?.allowNegative) {
+          showToast('Negative balance confirmation required.', 'error');
+          return;
         }
       }
+      const contribId = makeId('contribution');
+      const prevBal = targetGoal.currentAmount;
+      const nextBal = addMoney(prevBal, amount);
+      const goalTx: GoalTransaction = {
+        id: contribId,
+        goalId,
+        walletId: walletId || undefined,
+        type: 'contribution',
+        amount,
+        note: options?.note?.trim() || (targetWallet ? `From ${targetWallet.name}` : 'Goal contribution'),
+        previousBalance: prevBal,
+        newBalance: nextBal,
+        occurredAt: new Date().toISOString(),
+      };
+      if (sessionMode === 'supabase' && supabase && !queueFinancialMutation(data.profile.id, 'goal_contribution', 'upsert', {
+        id: contribId, goal_id: goalId, wallet_id: walletId ?? null, amount,
+        ...(options?.allowNegative ? { allow_negative: true } : {}),
+        ...(goalTx.note ? { note: goalTx.note } : {}),
+      }, isOnline, msg => showToast(`Sync error: ${msg}`, 'error'))) return;
+
+      const pct = targetGoal.targetAmount > 0 ? Math.round((nextBal / targetGoal.targetAmount) * 100) : 0;
+      const milestone = getGoalMilestoneCrossed(pct);
+
+      setData((prev) => {
+        const nextNotifications = [...prev.notifications];
+        const contribNotif = buildNotificationRecord(makeId('notif'), {
+          title: `Goal contribution: ${targetGoal.name}`,
+          body: `Added ${amount} (${nextBal} of ${targetGoal.targetAmount}).`,
+          kind: 'goal',
+          actionRoute: 'goals',
+          entityId: goalId,
+          dedupeKey: `goal-contrib-${contribId}`,
+        });
+        if (!hasDuplicateNotification(nextNotifications, contribNotif.dedupeKey)) {
+          nextNotifications.unshift(contribNotif);
+        }
+        if (milestone) {
+          const mKey = `goal-${goalId}-milestone-${milestone}`;
+          if (!hasDuplicateNotification(nextNotifications, mKey)) {
+            nextNotifications.unshift(
+              buildNotificationRecord(makeId('notif'), {
+                title: milestone === 100 ? `Goal achieved: ${targetGoal.name}!` : `Goal milestone (${milestone}%): ${targetGoal.name}`,
+                body:
+                  milestone === 100
+                    ? `You reached your target of ${targetGoal.targetAmount} for ${targetGoal.name}.`
+                    : `${targetGoal.name} reached ${milestone}% of its target.`,
+                kind: 'goal',
+                actionRoute: 'goals',
+                entityId: goalId,
+                dedupeKey: mKey,
+              }),
+            );
+          }
+        }
+        return {
+          ...prev,
+          goals: prev.goals.map((g) =>
+            g.id === goalId ? { ...g, currentAmount: nextBal } : g,
+          ),
+          goalTransactions: [goalTx, ...(prev.goalTransactions ?? [])],
+          wallets: walletId
+            ? prev.wallets.map((w) =>
+                w.id === walletId ? { ...w, balance: addMoney(w.balance, -amount) } : w,
+              )
+            : prev.wallets,
+          notifications: nextNotifications,
+        };
+      });
+      showToast('Contribution added to goal', 'success');
     },
-    [data.goals, data.profile.id, data.wallets, sessionMode, showToast],
+    [data.goals, data.profile.id, data.wallets, isOnline, sessionMode, showToast],
   );
 
   const deleteGoal = useCallback(
     (id: string) => {
+      const goal = data.goals.find(g => g.id === id);
+      if (!goal) return;
+      if (goal.currentAmount !== 0) { showToast('Funded goals cannot be deleted.', 'error'); return; }
+      if (sessionMode === 'supabase' && supabase && !queueFinancialMutation(data.profile.id, 'goals', 'delete',
+        { id, user_id: data.profile.id }, isOnline, msg => showToast(`Sync error: ${msg}`, 'error'))) return;
       setData((prev) => ({ ...prev, goals: prev.goals.filter((g) => g.id !== id) }));
       showToast('Goal deleted', 'info');
-      if (sessionMode === 'supabase' && supabase) {
-        void runSupabaseSync(
-          supabase.from('goals').delete().eq('id', id).eq('user_id', data.profile.id),
-          (msg) => showToast(`Sync error: ${msg}`, 'error'),
-        );
-      }
     },
-    [data.profile.id, sessionMode, showToast],
+    [data.goals, data.profile.id, isOnline, sessionMode, showToast],
   );
 
   // Assets & Liabilities
@@ -1377,6 +1646,38 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     [data.profile.id, sessionMode, showToast],
   );
 
+  const updateSubscription = useCallback(
+    (sub: Subscription) => {
+      if (!sub.name.trim() || !Number.isFinite(sub.amount) || sub.amount <= 0) return;
+      const clean = { ...sub, name: sub.name.trim() };
+      setData((prev) => ({
+        ...prev,
+        subscriptions: prev.subscriptions.map((s) => (s.id === clean.id ? clean : s)),
+      }));
+      showToast('Subscription updated', 'success');
+      if (sessionMode === 'supabase' && supabase) {
+        void runSupabaseSync(
+          supabase
+            .from('subscriptions')
+            .update({
+              name: clean.name,
+              amount: clean.amount,
+              billing_cycle: clean.billingCycle,
+              next_renewal_date: clean.nextRenewalDate,
+              status: clean.status,
+              category_id: clean.categoryId ?? null,
+              wallet_id: clean.walletId ?? null,
+              icon: clean.icon,
+            })
+            .eq('id', clean.id)
+            .eq('user_id', data.profile.id),
+          (msg) => showToast(`Sync error: ${msg}`, 'error'),
+        );
+      }
+    },
+    [data.profile.id, sessionMode, showToast],
+  );
+
   const toggleSubscriptionStatus = useCallback(
     (id: string) => {
       const current = data.subscriptions.find((s) => s.id === id);
@@ -1420,40 +1721,47 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   );
 
   // Bills
+  const updateBill = useCallback((bill: Bill) => {
+    const old = data.bills.find(b => b.id === bill.id);
+    if (!old || old.status === 'paid' || !bill.name.trim() || !Number.isFinite(bill.amount)
+      || bill.amount <= 0 || Number(bill.amount.toFixed(2)) !== bill.amount) return false;
+    const next = { ...old, name: bill.name.trim(), amount: bill.amount, dueDate: bill.dueDate,
+      categoryId: bill.categoryId, walletId: bill.walletId };
+    if (sessionMode === 'supabase' && supabase && !queueFinancialMutation(data.profile.id, 'financial_edit', 'upsert', {
+      id: bill.id, kind: 'bill', row: billRow(next, data.profile.id), expected: billRow(old, data.profile.id),
+    }, isOnline, msg => showToast(`Sync error: ${msg}`, 'error'))) return false;
+    setData(prev => ({ ...prev, bills: prev.bills.map(b => b.id === next.id ? next : b) }));
+    showToast('Bill updated');
+    return true;
+  }, [data.bills, data.profile.id, isOnline, sessionMode, showToast]);
+
   const addBill = useCallback(
     (bill: Omit<Bill, 'id'>) => {
       const id = makeId('bill');
+      if (sessionMode === 'supabase' && supabase && !queueFinancialMutation(data.profile.id, 'bills', 'upsert',
+        billRow({ ...bill, id }, data.profile.id), isOnline, msg => showToast(`Sync error: ${msg}`, 'error'))) return;
       setData((prev) => ({ ...prev, bills: [...prev.bills, { ...bill, id }] }));
       showToast(`Bill "${bill.name}" added`, 'success');
-      if (sessionMode === 'supabase' && supabase) {
-        void runSupabaseSync(
-          supabase.from('bills').insert({
-            id,
-            user_id: data.profile.id,
-            name: bill.name,
-            amount: bill.amount,
-            due_date: bill.dueDate,
-            status: bill.status,
-            reminder_days_before: bill.reminderDaysBefore,
-            category_id: bill.categoryId ?? null,
-            wallet_id: bill.walletId ?? null,
-            paid_at: bill.paidAt ?? null,
-          }),
-          (msg) => showToast(`Sync error: ${msg}`, 'error'),
-        );
-      }
     },
-    [data.profile.id, sessionMode, showToast],
+    [data.profile.id, isOnline, sessionMode, showToast],
   );
 
   const markBillPaid = useCallback(
-    (id: string) => {
+    (id: string, options?: { allowNegative?: boolean }) => {
       const target = data.bills.find((b) => b.id === id);
       if (!target || target.status === 'paid') return;
       const paidAt = new Date().toISOString();
       const wallet = target.walletId
         ? data.wallets.find((w) => w.id === target.walletId)
         : data.wallets[0];
+      if (!wallet) { showToast('Select an existing wallet before paying this bill.', 'error'); return; }
+      const impact = evaluateNegativeBalanceImpact(data.wallets, [
+        { walletId: wallet.id, delta: -target.amount },
+      ]);
+      if (impact.requiresConfirmation && !options?.allowNegative) {
+        showToast('Negative balance confirmation required.', 'error');
+        return;
+      }
       const billsCategory = data.categories.find(
         (c) => c.type === 'expense' && c.name.toLowerCase().includes('bill'),
       );
@@ -1468,154 +1776,236 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
             walletId: wallet.id,
             occurredAt: paidAt,
             memo: 'Bill payment',
+            financialRecordId: id,
+            financialRecordKind: 'bill',
           }
         : null;
+
+      if (sessionMode === 'supabase' && supabase && newTx && !queueFinancialMutation(data.profile.id,
+        'financial_payment', 'upsert', { id: newTx.id, kind: 'bill', record_id: id,
+          transaction: transactionRow(newTx, data.profile.id, Boolean(options?.allowNegative)) }, isOnline,
+        msg => showToast(`Sync error: ${msg}`, 'error'))) return;
 
       setData((prev) => ({
         ...prev,
         bills: prev.bills.map((b) => (b.id === id ? { ...b, status: 'paid', paidAt } : b)),
-        wallets: wallet
-          ? prev.wallets.map((w) =>
-              w.id === wallet.id ? { ...w, balance: w.balance - target.amount } : w,
-            )
-          : prev.wallets,
+        wallets: prev.wallets.map((w) =>
+          w.id === wallet.id ? { ...w, balance: addMoney(w.balance, -target.amount) } : w),
         transactions: newTx ? [newTx, ...prev.transactions] : prev.transactions,
       }));
       showToast('Bill marked as paid', 'success');
 
-      if (sessionMode === 'supabase' && supabase) {
-        const userId = data.profile.id;
-        const onErr = (msg: string) => showToast(`Sync error: ${msg}`, 'error');
-        void runSupabaseSync(
-          supabase
-            .from('bills')
-            .update({ status: 'paid', paid_at: paidAt })
-            .eq('id', id)
-            .eq('user_id', userId),
-          onErr,
-        );
-        if (newTx && wallet) {
-          void runSupabaseSync(
-            supabase.from('transactions').insert({
-              id: newTx.id,
-              user_id: userId,
-              type: newTx.type,
-              amount: newTx.amount,
-              description: newTx.description,
-              category_id: newTx.categoryId ?? null,
-              wallet_id: newTx.walletId,
-              occurred_at: newTx.occurredAt,
-              memo: newTx.memo ?? null,
-            }),
-            onErr,
-          );
-          syncWalletBalance(userId, wallet.id, wallet.balance - target.amount, onErr);
-        }
-      }
     },
-    [data.bills, data.categories, data.profile.id, data.wallets, sessionMode, showToast],
+    [data.bills, data.categories, data.profile.id, data.wallets, isOnline, sessionMode, showToast],
   );
 
   const deleteBill = useCallback(
     (id: string) => {
+      const bill = data.bills.find(b => b.id === id);
+      if (!bill) return;
+      if (bill.status === 'paid') { showToast('Paid bills retain their payment history.', 'error'); return; }
+      if (sessionMode === 'supabase' && supabase && !queueFinancialMutation(data.profile.id, 'bills', 'delete',
+        billRow(bill, data.profile.id), isOnline, msg => showToast(`Sync error: ${msg}`, 'error'))) return;
       setData((prev) => ({ ...prev, bills: prev.bills.filter((b) => b.id !== id) }));
       showToast('Bill deleted', 'info');
-      if (sessionMode === 'supabase' && supabase) {
-        void runSupabaseSync(
-          supabase.from('bills').delete().eq('id', id).eq('user_id', data.profile.id),
-          (msg) => showToast(`Sync error: ${msg}`, 'error'),
-        );
-      }
     },
-    [data.profile.id, sessionMode, showToast],
+    [data.bills, data.profile.id, isOnline, sessionMode, showToast],
   );
 
   // Loans
+  const updateLoan = useCallback((loan: Loan) => {
+    const old = data.loans.find(l => l.id === loan.id);
+    if (!old || !loan.name.trim() || !loan.counterparty.trim() || !Number.isFinite(loan.totalAmount)
+      || loan.totalAmount <= 0 || Number(loan.totalAmount.toFixed(2)) !== loan.totalAmount) return false;
+    const remaining = addMoney(loan.totalAmount, -(old.totalAmount - old.remainingAmount));
+    if (remaining < 0) return false;
+    const next: Loan = {
+      ...old,
+      name: loan.name.trim(),
+      counterparty: loan.counterparty.trim(),
+      totalAmount: loan.totalAmount,
+      remainingAmount: remaining,
+      interestRate: loan.interestRate ?? old.interestRate ?? 0,
+      interestRatePeriod: loan.interestRatePeriod ?? old.interestRatePeriod ?? 'annual',
+      calculationMethod: loan.calculationMethod ?? old.calculationMethod ?? 'reducing_balance',
+      durationMonths: loan.durationMonths ?? old.durationMonths,
+      startDate: loan.startDate ?? old.startDate,
+      nextPaymentDate: loan.nextPaymentDate ?? old.nextPaymentDate,
+      description: loan.description?.trim() || undefined,
+      dueDate: loan.dueDate,
+      walletId: loan.walletId,
+    };
+    if (sessionMode === 'supabase' && supabase && !queueFinancialMutation(data.profile.id, 'financial_edit', 'upsert', {
+      id: loan.id, kind: 'loan', row: loanRow(next, data.profile.id), expected: loanRow(old, data.profile.id),
+    }, isOnline, msg => showToast(`Sync error: ${msg}`, 'error'))) return false;
+    setData(prev => ({ ...prev, loans: prev.loans.map(l => l.id === next.id ? next : l) }));
+    showToast('Loan updated');
+    return true;
+  }, [data.loans, data.profile.id, isOnline, sessionMode, showToast]);
+
   const addLoan = useCallback(
     (loan: Omit<Loan, 'id'>) => {
       const id = makeId('loan');
+      if (sessionMode === 'supabase' && supabase && !queueFinancialMutation(data.profile.id, 'loans', 'upsert',
+        loanRow({ ...loan, id }, data.profile.id), isOnline, msg => showToast(`Sync error: ${msg}`, 'error'))) return;
       setData((prev) => ({ ...prev, loans: [...prev.loans, { ...loan, id }] }));
       showToast(`Loan "${loan.name}" added`, 'success');
-      if (sessionMode === 'supabase' && supabase) {
-        void runSupabaseSync(
-          supabase.from('loans').insert({
-            id,
-            user_id: data.profile.id,
-            name: loan.name,
-            counterparty: loan.counterparty,
-            direction: loan.direction,
-            total_amount: loan.totalAmount,
-            remaining_amount: loan.remainingAmount,
-            due_date: loan.dueDate ?? null,
-            wallet_id: loan.walletId ?? null,
-          }),
-          (msg) => showToast(`Sync error: ${msg}`, 'error'),
-        );
-      }
     },
-    [data.profile.id, sessionMode, showToast],
+    [data.profile.id, isOnline, sessionMode, showToast],
   );
 
   const recordLoanRepayment = useCallback(
-    (loanId: string, amount: number) => {
-      if (amount <= 0) return;
+    (loanId: string, amount: number, options?: { allowNegative?: boolean; description?: string }) => {
+      if (!Number.isFinite(amount) || amount <= 0) return;
       const loan = data.loans.find((l) => l.id === loanId);
       if (!loan) return;
-      const applied = Math.min(amount, loan.remainingAmount);
-      const nextRemaining = Math.max(0, loan.remainingAmount - applied);
+      const applied = Math.min(Math.round(amount * 100) / 100, loan.remainingAmount);
+      if (applied <= 0) return;
+      const breakdown = computeLoanRepaymentBreakdown(loan, applied);
+      const nextRemaining = Math.max(0, addMoney(loan.remainingAmount, -applied));
       const wallet = loan.walletId
         ? data.wallets.find((w) => w.id === loan.walletId)
         : data.wallets[0];
+      if (!wallet) { showToast('Select an existing wallet before recording repayment.', 'error'); return; }
       const isOwedByMe = loan.direction === 'owed_by_me';
+      if (isOwedByMe) {
+        const impact = evaluateNegativeBalanceImpact(data.wallets, [
+          { walletId: wallet.id, delta: -applied },
+        ]);
+        if (impact.requiresConfirmation && !options?.allowNegative) {
+          showToast('Negative balance confirmation required.', 'error');
+          return;
+        }
+      }
       const nextBalance = wallet
         ? isOwedByMe
-          ? wallet.balance - applied
-          : wallet.balance + applied
+          ? addMoney(wallet.balance, -applied)
+          : addMoney(wallet.balance, applied)
         : undefined;
+      const nowIso = new Date().toISOString();
+      const payment: Transaction = {
+        id: makeId('tx'), type: isOwedByMe ? 'expense' : 'income', amount: applied,
+        description: loan.name, walletId: wallet.id, occurredAt: nowIso,
+        memo: options?.description?.trim() || 'Loan repayment',
+        financialRecordId: loanId, financialRecordKind: 'loan',
+      };
+      const loanTx: LoanTransaction = {
+        id: payment.id,
+        loanId,
+        walletId: wallet.id,
+        txType: 'repayment',
+        amount: applied,
+        principalAmount: breakdown.principalAmount,
+        interestAmount: breakdown.interestAmount,
+        remainingBalance: nextRemaining,
+        description: options?.description?.trim() || (isOwedByMe ? 'Repayment' : 'Debt payment received'),
+        occurredAt: nowIso,
+      };
 
+      if (sessionMode === 'supabase' && supabase && !queueFinancialMutation(data.profile.id,
+        'financial_payment', 'upsert', { id: payment.id, kind: 'loan', record_id: loanId,
+          transaction: transactionRow(payment, data.profile.id, Boolean(options?.allowNegative)) }, isOnline,
+        msg => showToast(`Sync error: ${msg}`, 'error'))) return;
+
+      const kindLabel = isOwedByMe ? 'loan' : 'debt';
+      setData((prev) => {
+        const nextNotifications = [...prev.notifications];
+        const repayNotif = buildNotificationRecord(makeId('notif'), {
+          title: nextRemaining === 0
+            ? `${isOwedByMe ? 'Loan fully repaid' : 'Debt settled'}: ${loan.name}`
+            : `${isOwedByMe ? 'Loan' : 'Debt'} payment recorded: ${loan.name}`,
+          body: nextRemaining === 0
+            ? `${loan.name} has been settled in full.`
+            : `Recorded ${applied}. Remaining balance: ${nextRemaining}.`,
+          kind: kindLabel,
+          actionRoute: 'loans',
+          entityId: loanId,
+          dedupeKey: `loan-repay-${payment.id}`,
+        });
+        if (!hasDuplicateNotification(nextNotifications, repayNotif.dedupeKey)) {
+          nextNotifications.unshift(repayNotif);
+        }
+        return {
+          ...prev,
+          transactions: [payment, ...prev.transactions],
+          loanTransactions: [loanTx, ...(prev.loanTransactions ?? [])],
+          loans: prev.loans.map((l) =>
+            l.id === loanId ? { ...l, remainingAmount: nextRemaining } : l,
+          ),
+          wallets:
+            wallet && nextBalance !== undefined
+              ? prev.wallets.map((w) => (w.id === wallet.id ? { ...w, balance: nextBalance } : w))
+              : prev.wallets,
+          notifications: nextNotifications,
+        };
+      });
+      showToast('Repayment recorded', 'success');
+
+    },
+    [data.loans, data.profile.id, data.wallets, isOnline, sessionMode, showToast],
+  );
+
+  const recordLoanAdjustment = useCallback(
+    (loanId: string, txType: 'interest' | 'adjustment', amount: number, description?: string) => {
+      if (!Number.isFinite(amount) || amount <= 0) return;
+      const loan = data.loans.find((l) => l.id === loanId);
+      if (!loan) return;
+      const cleanAmt = Math.round(amount * 100) / 100;
+      const nextRemaining = addMoney(loan.remainingAmount, cleanAmt);
+      const nowIso = new Date().toISOString();
+      const entry: LoanTransaction = {
+        id: makeId('ltx'),
+        loanId,
+        txType,
+        amount: cleanAmt,
+        principalAmount: txType === 'adjustment' ? cleanAmt : 0,
+        interestAmount: txType === 'interest' ? cleanAmt : 0,
+        remainingBalance: nextRemaining,
+        description: description?.trim() || (txType === 'interest' ? 'Interest charge' : 'Balance adjustment'),
+        occurredAt: nowIso,
+      };
       setData((prev) => ({
         ...prev,
         loans: prev.loans.map((l) =>
           l.id === loanId ? { ...l, remainingAmount: nextRemaining } : l,
         ),
-        wallets:
-          wallet && nextBalance !== undefined
-            ? prev.wallets.map((w) => (w.id === wallet.id ? { ...w, balance: nextBalance } : w))
-            : prev.wallets,
+        loanTransactions: [entry, ...(prev.loanTransactions ?? [])],
       }));
-      showToast('Repayment recorded', 'success');
-
-      if (sessionMode === 'supabase' && supabase) {
-        const userId = data.profile.id;
-        const onErr = (msg: string) => showToast(`Sync error: ${msg}`, 'error');
-        void runSupabaseSync(
-          supabase
-            .from('loans')
-            .update({ remaining_amount: nextRemaining })
-            .eq('id', loanId)
-            .eq('user_id', userId),
-          onErr,
-        );
-        if (wallet && nextBalance !== undefined) {
-          syncWalletBalance(userId, wallet.id, nextBalance, onErr);
-        }
-      }
-    },
-    [data.loans, data.profile.id, data.wallets, sessionMode, showToast],
-  );
-
-  const deleteLoan = useCallback(
-    (id: string) => {
-      setData((prev) => ({ ...prev, loans: prev.loans.filter((l) => l.id !== id) }));
-      showToast('Loan removed', 'info');
+      showToast(txType === 'interest' ? 'Interest entry recorded' : 'Loan adjustment recorded', 'info');
       if (sessionMode === 'supabase' && supabase) {
         void runSupabaseSync(
-          supabase.from('loans').delete().eq('id', id).eq('user_id', data.profile.id),
+          supabase.from('loan_transactions').insert({
+            id: entry.id,
+            user_id: data.profile.id,
+            loan_id: loanId,
+            tx_type: txType,
+            amount: cleanAmt,
+            principal_amount: entry.principalAmount,
+            interest_amount: entry.interestAmount,
+            remaining_balance: nextRemaining,
+            description: entry.description ?? null,
+            occurred_at: nowIso,
+          }),
           (msg) => showToast(`Sync error: ${msg}`, 'error'),
         );
       }
     },
-    [data.profile.id, sessionMode, showToast],
+    [data.loans, data.profile.id, sessionMode, showToast],
+  );
+
+  const deleteLoan = useCallback(
+    (id: string) => {
+      const loan = data.loans.find(l => l.id === id);
+      if (!loan) return;
+      if (loan.remainingAmount !== loan.totalAmount) {
+        showToast('Loans with repayments retain their payment history.', 'error'); return;
+      }
+      if (sessionMode === 'supabase' && supabase && !queueFinancialMutation(data.profile.id, 'loans', 'delete',
+        loanRow(loan, data.profile.id), isOnline, msg => showToast(`Sync error: ${msg}`, 'error'))) return;
+      setData((prev) => ({ ...prev, loans: prev.loans.filter((l) => l.id !== id) }));
+      showToast('Loan removed', 'info');
+    },
+    [data.loans, data.profile.id, isOnline, sessionMode, showToast],
   );
 
   // Categories
@@ -1769,6 +2159,37 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     [data.profile.id, isOnline, sessionMode, showToast],
   );
 
+  const runSavingChallenge = useCallback(async (action: ChallengeAction) => {
+    if (sessionMode === 'demo') {
+      try {
+        setData(applyChallengeAction(data, action));
+      } catch (error) {
+        if (action.kind === 'save' && error instanceof Error && error.message.includes('Insufficient')) {
+          const id = action.operationId;
+          setData(prev => prev.notifications.some(n => n.id === id) ? prev : { ...prev,
+            notifications: [{ id, title: 'Insufficient wallet balance', body: 'Savings transfer could not be completed.',
+              kind: 'system', isRead: false, actionRoute: 'saving-challenges', createdAt: action.at }, ...prev.notifications] });
+        }
+        throw error;
+      }
+      return;
+    }
+    if (sessionMode !== 'supabase' || !supabase || !isOnline)
+      throw new Error('Connect to the internet to update a savings challenge.');
+    if ((action.kind === 'save' || action.kind === 'undo' || action.kind === 'delete') && loadOfflineQueue(data.profile.id).length)
+      throw new Error('Sync or resolve pending ledger changes before transferring savings.');
+    const { data: result, error } = action.kind === 'delete'
+      ? await supabase.rpc('delete_saving_challenge', { p_goal: action.id, p_user: data.profile.id })
+      : await supabase.rpc('apply_saving_challenge', { p_user: data.profile.id, p_action: action });
+    if (error) throw new Error(error.message);
+    const remote = await fetchOrSeedUserDataset(data.profile.id, data.profile.email, data.profile.fullName);
+    setData(prev => ({
+      ...mergeCloudWithPendingOffline(remote, prev, loadOfflineQueue(data.profile.id)),
+      profile: { ...remote.profile, authProvider: prev.profile.authProvider },
+    }));
+    if (result?.error) throw new Error(result.error);
+  }, [data, sessionMode, isOnline]);
+
   const refreshFromCloud = useCallback(async () => {
     if (sessionMode !== 'supabase' || !supabase || !data.profile.id) return;
     try {
@@ -1778,8 +2199,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         data.profile.fullName,
       );
       setData((prev) => ({
-        ...remote,
-        categories: remote.categories.filter(
+        ...mergeCloudWithPendingOffline(remote, prev, loadOfflineQueue(data.profile.id)),
+        categories: mergeCloudWithPendingOffline(remote, prev, loadOfflineQueue(data.profile.id)).categories.filter(
           (c) => !pendingDeletedCategoryIdsRef.current.has(c.id),
         ),
         profile: { ...remote.profile, authProvider: prev.profile.authProvider },
@@ -1790,6 +2211,118 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   }, [data.profile.email, data.profile.fullName, data.profile.id, sessionMode]);
 
   // Notifications
+  const pushNotification = useCallback(
+    (draft: NotificationDraft) => {
+      const id = makeId('notif');
+      const record = buildNotificationRecord(id, draft);
+      setData((prev) => {
+        if (hasDuplicateNotification(prev.notifications, draft.dedupeKey)) return prev;
+        return { ...prev, notifications: [record, ...prev.notifications] };
+      });
+      if (sessionMode === 'supabase' && supabase && data.profile.id) {
+        void runSupabaseSync(
+          supabase.from('notifications').insert({
+            id: record.id,
+            user_id: data.profile.id,
+            title: record.title,
+            body: record.body,
+            kind: record.kind,
+            is_read: false,
+            action_route: record.actionRoute ?? null,
+            dedupe_key: record.dedupeKey ?? null,
+            entity_id: record.entityId ?? null,
+          }),
+          () => undefined,
+        );
+      }
+    },
+    [data.profile.id, sessionMode],
+  );
+
+  const deleteNotification = useCallback(
+    (id: string) => {
+      setData((prev) => ({
+        ...prev,
+        notifications: prev.notifications.filter((n) => n.id !== id),
+      }));
+      if (sessionMode === 'supabase' && supabase) {
+        void runSupabaseSync(
+          supabase.from('notifications').delete().eq('id', id).eq('user_id', data.profile.id),
+          (msg) => showToast(`Sync error: ${msg}`, 'error'),
+        );
+      }
+    },
+    [data.profile.id, sessionMode, showToast],
+  );
+
+  // Automatic budget threshold notifications (50%, 75%, 90%, 100%) with deduplication
+  useEffect(() => {
+    if (!data.profile.budgetWarnings || !data.profile.id) return;
+    const catProgress = computeBudgetProgress(
+      data.budgets,
+      data.transactions,
+      data.categories,
+      selectedMonth,
+    );
+    const overallProgress = computeOverallBudgetProgress(
+      data.budgets,
+      data.transactions,
+      selectedMonth,
+    );
+
+    const pending: NotificationDraft[] = [];
+    for (const item of catProgress) {
+      const crossed = getBudgetThresholdCrossed(item.percentage);
+      if (!crossed) continue;
+      const key = `budget-${item.budget.id}-${selectedMonth}-${crossed}`;
+      if (!hasDuplicateNotification(data.notifications, key)) {
+        pending.push({
+          title:
+            item.percentage > 100
+              ? `Budget exceeded: ${item.category?.name ?? 'Category'}`
+              : `Budget alert (${crossed}%): ${item.category?.name ?? 'Category'}`,
+          body: `Used ${item.percentage}% (${item.spent} of ${item.budget.amount}).`,
+          kind: 'budget',
+          actionRoute: 'budgets',
+          dedupeKey: key,
+          entityId: item.budget.id,
+        });
+      }
+    }
+    if (overallProgress) {
+      const crossed = getBudgetThresholdCrossed(overallProgress.percentage);
+      if (crossed) {
+        const key = `overall-budget-${overallProgress.budget.id}-${selectedMonth}-${crossed}`;
+        if (!hasDuplicateNotification(data.notifications, key)) {
+          pending.push({
+            title:
+              overallProgress.percentage > 100
+                ? 'Overall monthly budget exceeded'
+                : `Overall monthly budget at ${crossed}%`,
+            body: `Total spending reached ${overallProgress.percentage}% (${overallProgress.spent} of ${overallProgress.budget.amount}).`,
+            kind: 'budget',
+            actionRoute: 'budgets',
+            dedupeKey: key,
+            entityId: overallProgress.budget.id,
+          });
+        }
+      }
+    }
+
+    if (pending.length > 0) {
+      pending.forEach((draft) => pushNotification(draft));
+    }
+  }, [
+    data.budgets,
+    data.categories,
+    data.notifications,
+    data.profile.budgetWarnings,
+    data.profile.id,
+    data.transactions,
+    pushNotification,
+    selectedMonth,
+  ]);
+
   const markNotificationRead = useCallback(
     (id: string) => {
       setData((prev) => ({
@@ -2386,6 +2919,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<LedgerContextValue>(
     () => ({
       data,
+      runSavingChallenge,
       sessionMode,
       authScreen,
       setAuthScreen,
@@ -2417,8 +2951,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       updateWallet,
       deleteWallet,
       upsertBudget,
+      upsertOverallBudget,
+      updateBudget,
       deleteBudget,
       addGoal,
+      updateGoal,
       addMoneyToGoal,
       deleteGoal,
       addAssetLiability,
@@ -2427,21 +2964,27 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       updateInvestmentValue,
       deleteInvestment,
       addSubscription,
+      updateSubscription,
       toggleSubscriptionStatus,
       deleteSubscription,
       addBill,
+      updateBill,
       markBillPaid,
       deleteBill,
       addLoan,
+      updateLoan,
       recordLoanRepayment,
+      recordLoanAdjustment,
       deleteLoan,
       addCategory,
       updateCategory,
       reorderCategory,
       deleteCategory,
       refreshFromCloud,
+      pushNotification,
       markNotificationRead,
       markAllNotificationsRead,
+      deleteNotification,
       addReminder,
       updateReminder,
       deleteReminder,
@@ -2468,6 +3011,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       data,
+      runSavingChallenge,
       sessionMode,
       authScreen,
       route,
@@ -2496,8 +3040,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       updateWallet,
       deleteWallet,
       upsertBudget,
+      upsertOverallBudget,
+      updateBudget,
       deleteBudget,
       addGoal,
+      updateGoal,
       addMoneyToGoal,
       deleteGoal,
       addAssetLiability,
@@ -2506,21 +3053,27 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       updateInvestmentValue,
       deleteInvestment,
       addSubscription,
+      updateSubscription,
       toggleSubscriptionStatus,
       deleteSubscription,
       addBill,
+      updateBill,
       markBillPaid,
       deleteBill,
       addLoan,
+      updateLoan,
       recordLoanRepayment,
+      recordLoanAdjustment,
       deleteLoan,
       addCategory,
       updateCategory,
       reorderCategory,
       deleteCategory,
       refreshFromCloud,
+      pushNotification,
       markNotificationRead,
       markAllNotificationsRead,
+      deleteNotification,
       addReminder,
       updateReminder,
       deleteReminder,

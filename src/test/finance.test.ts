@@ -9,6 +9,7 @@ import {
   computeSpendingBreakdown,
   computeSubscriptionCosts,
   computeTotalBalance,
+  computeUpcomingObligationsTotal,
 } from '../lib/finance';
 import { answerLedgerQuestion, generateInsights } from '../lib/aiInsights';
 import { exportLedgerJSON, exportTransactionsCSV, parseLedgerBackupJSON } from '../lib/backup';
@@ -16,8 +17,30 @@ import { exportLedgerJSON, exportTransactionsCSV, parseLedgerBackupJSON } from '
 describe('LEDGER financial calculations', () => {
   const demo = createDemoDataset();
 
-  it('computes total wallet balance accurately', () => {
-    expect(computeTotalBalance(demo.wallets)).toBe(248550);
+  it('includes outstanding debts and normalizes subscription cycles', () => {
+    const loans = [{ ...demo.loans[0], direction: 'owed_by_me' as const, remainingAmount: 20000 }];
+    const subscriptions = [{ ...demo.subscriptions[0], status: 'active' as const,
+      billingCycle: 'yearly' as const, amount: 1200 }];
+    expect(computeUpcomingObligationsTotal([], subscriptions, loans)).toBe(20100);
+  });
+
+  it('computes total wallet balance accurately (excluding credit-card available credit)', () => {
+    expect(computeTotalBalance(demo.wallets)).toBe(204950);
+  });
+
+  it('aggregates decimal money in cents without floating-point residue', () => {
+    const wallets = [
+      { ...demo.wallets[0], balance: 0.1 },
+      { ...demo.wallets[1], balance: 0.2 },
+      { ...demo.wallets[2], balance: -0.1, type: 'cash' as const },
+    ];
+    expect(computeTotalBalance(wallets)).toBe(0.2);
+    const summary = computeMonthlySummary([
+      { id: 'i1', type: 'income', amount: 0.1, description: 'A', walletId: 'w', occurredAt: '2026-01-01' },
+      { id: 'i2', type: 'income', amount: 0.2, description: 'B', walletId: 'w', occurredAt: '2026-01-02' },
+      { id: 'e1', type: 'expense', amount: 0.1, description: 'C', walletId: 'w', occurredAt: '2026-01-03' },
+    ], '2026-01');
+    expect(summary).toEqual({ income: 0.3, expenses: 0.1, netCashFlow: 0.2, savingsRate: 67 });
   });
 
   it('computes December 2026 monthly income, expenses, and net cash flow', () => {
@@ -54,11 +77,11 @@ describe('LEDGER financial calculations', () => {
       demo.assetsLiabilities,
       demo.loans,
     );
-    // Wallets 2,48,550 + Investments 3,89,400 + Car 6,90,000 + Receivable 5,000 = 13,32,950
+    // Wallets (cash + bank) 2,04,950 + Investments 3,89,400 + Car 6,90,000 + Receivable 5,000 = 12,89,350
     // Liabilities: Education loan 82,000 + Car loan 2,50,000 = 3,32,000
-    expect(nw.totalAssets).toBe(1332950);
+    expect(nw.totalAssets).toBe(1289350);
     expect(nw.totalLiabilities).toBe(332000);
-    expect(nw.netWorth).toBe(1000950);
+    expect(nw.netWorth).toBe(957350);
   });
 
   it('computes investment portfolio P&L', () => {
@@ -76,7 +99,7 @@ describe('LEDGER financial calculations', () => {
 
   it('computes 30-day cash forecast from actual records', () => {
     const forecast = compute30DayForecast(demo, '2026-12');
-    expect(forecast.startingBalance).toBe(248550);
+    expect(forecast.startingBalance).toBe(204950);
     expect(forecast.expectedIncome).toBe(85000);
     expect(forecast.expectedExpenses).toBe(37400);
   });

@@ -12,6 +12,24 @@ import type {
 } from '../types/ledger';
 import { toMonthKey } from './format';
 
+function cents(value: number): number {
+  return Math.round(value * 100);
+}
+
+function money(valueInCents: number): number {
+  return valueInCents / 100;
+}
+
+function sumMoney(values: Iterable<number>): number {
+  let total = 0;
+  for (const value of values) total += cents(value);
+  return money(total);
+}
+
+function addMoney(a: number, b: number): number {
+  return money(cents(a) + cents(b));
+}
+
 export interface MonthlySummary {
   income: number;
   expenses: number;
@@ -20,20 +38,37 @@ export interface MonthlySummary {
 }
 
 export function computeTotalBalance(wallets: Wallet[]): number {
-  return wallets.reduce((sum, w) => sum + w.balance, 0);
+  return wallets
+    .filter((w) => w.type !== 'credit_card')
+    .reduce((sum, w) => addMoney(sum, w.balance), 0);
+}
+
+export function computeCreditCardDebt(wallets: Wallet[]): number {
+  return wallets
+    .filter((w) => w.type === 'credit_card')
+    .reduce((sum, w) => {
+      const limit =
+        w.creditLimit !== undefined && Number.isFinite(w.creditLimit) && w.creditLimit >= 0
+          ? w.creditLimit
+          : Math.max(0, w.balance);
+      const used = Math.max(0, limit - w.balance);
+      return addMoney(sum, used);
+    }, 0);
 }
 
 export function computeMonthlySummary(transactions: Transaction[], monthKey: string): MonthlySummary {
-  let income = 0;
-  let expenses = 0;
+  let incomeCents = 0;
+  let expenseCents = 0;
 
   for (const tx of transactions) {
     if (toMonthKey(tx.occurredAt) !== monthKey) continue;
-    if (tx.type === 'income') income += tx.amount;
-    else if (tx.type === 'expense') expenses += tx.amount;
+    if (tx.type === 'income') incomeCents += cents(tx.amount);
+    else if (tx.type === 'expense') expenseCents += cents(tx.amount);
   }
 
-  const netCashFlow = income - expenses;
+  const income = money(incomeCents);
+  const expenses = money(expenseCents);
+  const netCashFlow = addMoney(income, -expenses);
   const savingsRate = income > 0 ? Math.round((netCashFlow / income) * 100) : 0;
   return { income, expenses, netCashFlow, savingsRate };
 }
@@ -58,19 +93,20 @@ export function computeSpendingBreakdown(
   for (const tx of transactions) {
     if (tx.type !== 'expense' || toMonthKey(tx.occurredAt) !== monthKey) continue;
     const key = tx.categoryId ?? 'uncategorized';
-    totals.set(key, (totals.get(key) ?? 0) + tx.amount);
-    grandTotal += tx.amount;
+    totals.set(key, (totals.get(key) ?? 0) + cents(tx.amount));
+    grandTotal += cents(tx.amount);
   }
 
   return Array.from(totals.entries())
-    .map(([categoryId, amount]) => {
+    .map(([categoryId, amountCents]) => {
       const cat = catMap.get(categoryId);
+      const amount = money(amountCents);
       return {
         categoryId,
         name: cat?.name ?? 'Other',
         color: cat?.color ?? '#A791FF',
         amount,
-        percentage: grandTotal > 0 ? Math.round((amount / grandTotal) * 100) : 0,
+        percentage: grandTotal > 0 ? Math.round((amountCents / grandTotal) * 100) : 0,
       };
     })
     .sort((a, b) => b.amount - a.amount);
@@ -116,6 +152,42 @@ export interface BudgetProgress {
   status: 'healthy' | 'near_limit' | 'over';
 }
 
+export interface OverallBudgetProgress {
+  budget: Budget;
+  spent: number;
+  remaining: number;
+  percentage: number;
+  status: 'healthy' | 'near_limit' | 'over';
+}
+
+export function computeOverallBudgetProgress(
+  budgets: Budget[],
+  transactions: Transaction[],
+  monthKey: string,
+): OverallBudgetProgress | null {
+  const overall = budgets.find(
+    (b) => (b.isOverall || !b.categoryId) && b.monthKey === monthKey,
+  );
+  if (!overall) return null;
+  const spent = transactions
+    .filter((tx) => {
+      if (tx.type !== 'expense') return false;
+      const d = tx.occurredAt.slice(0, 10);
+      if (overall.startDate && d < overall.startDate) return false;
+      if (overall.endDate && d > overall.endDate) return false;
+      return overall.startDate || overall.endDate ? true : toMonthKey(tx.occurredAt) === monthKey;
+    })
+    .reduce((sum, tx) => sum + cents(tx.amount), 0);
+
+  const cleanSpent = money(spent);
+  const percentage = overall.amount > 0 ? Math.round((cleanSpent / overall.amount) * 100) : 0;
+  const remaining = Math.max(0, Math.round((overall.amount - cleanSpent) * 100) / 100);
+  const status: OverallBudgetProgress['status'] =
+    percentage > 100 ? 'over' : percentage >= 85 ? 'near_limit' : 'healthy';
+
+  return { budget: overall, spent: cleanSpent, remaining, percentage, status };
+}
+
 export function computeBudgetProgress(
   budgets: Budget[],
   transactions: Transaction[],
@@ -127,21 +199,22 @@ export function computeBudgetProgress(
 
   for (const tx of transactions) {
     if (tx.type !== 'expense' || toMonthKey(tx.occurredAt) !== monthKey || !tx.categoryId) continue;
-    spentByCategory.set(tx.categoryId, (spentByCategory.get(tx.categoryId) ?? 0) + tx.amount);
+      spentByCategory.set(tx.categoryId, (spentByCategory.get(tx.categoryId) ?? 0) + cents(tx.amount));
   }
 
   return budgets
-    .filter((b) => b.monthKey === monthKey)
+    .filter((b) => b.monthKey === monthKey && !b.isOverall && Boolean(b.categoryId))
     .map((budget) => {
-      const spent = spentByCategory.get(budget.categoryId) ?? 0;
+      const catId = budget.categoryId ?? '';
+      const spent = money(spentByCategory.get(catId) ?? 0);
       const percentage = budget.amount > 0 ? Math.round((spent / budget.amount) * 100) : 0;
-      const remaining = Math.max(0, budget.amount - spent);
+      const remaining = Math.max(0, addMoney(budget.amount, -spent));
       const status: BudgetProgress['status'] =
         percentage > 100 ? 'over' : percentage >= 85 ? 'near_limit' : 'healthy';
 
       return {
         budget,
-        category: catMap.get(budget.categoryId),
+        category: catMap.get(catId),
         spent,
         remaining,
         percentage,
@@ -166,23 +239,24 @@ export function computeNetWorth(
   loans: Loan[],
 ): NetWorthSummary {
   const walletTotal = computeTotalBalance(wallets);
-  const investmentTotal = investments.reduce((s, inv) => s + inv.currentValue, 0);
+  const investmentTotal = sumMoney(investments.map((inv) => inv.currentValue));
   const otherAssetsTotal = assetsLiabilities
     .filter((item) => item.kind === 'asset')
-    .reduce((s, item) => s + item.value, 0);
+    .reduce((s, item) => addMoney(s, item.value), 0);
   const receivables = loans
     .filter((l) => l.direction === 'owed_to_me')
-    .reduce((s, l) => s + l.remainingAmount, 0);
+    .reduce((s, l) => addMoney(s, l.remainingAmount), 0);
 
   const otherLiabilities = assetsLiabilities
     .filter((item) => item.kind === 'liability')
-    .reduce((s, item) => s + item.value, 0);
+    .reduce((s, item) => addMoney(s, item.value), 0);
   const debtLiabilities = loans
     .filter((l) => l.direction === 'owed_by_me')
-    .reduce((s, l) => s + l.remainingAmount, 0);
+    .reduce((s, l) => addMoney(s, l.remainingAmount), 0);
+  const creditCardDebt = computeCreditCardDebt(wallets);
 
-  const totalAssets = walletTotal + investmentTotal + otherAssetsTotal + receivables;
-  const totalLiabilities = otherLiabilities + debtLiabilities;
+  const totalAssets = sumMoney([walletTotal, investmentTotal, otherAssetsTotal, receivables]);
+  const totalLiabilities = sumMoney([otherLiabilities, debtLiabilities, creditCardDebt]);
 
   return {
     totalAssets,
@@ -195,9 +269,9 @@ export function computeNetWorth(
 }
 
 export function computeInvestmentSummary(investments: Investment[]) {
-  const currentValue = investments.reduce((s, i) => s + i.currentValue, 0);
-  const invested = investments.reduce((s, i) => s + i.investedAmount, 0);
-  const profitLoss = currentValue - invested;
+  const currentValue = sumMoney(investments.map((i) => i.currentValue));
+  const invested = sumMoney(investments.map((i) => i.investedAmount));
+  const profitLoss = addMoney(currentValue, -invested);
   const returnPct = invested > 0 ? (profitLoss / invested) * 100 : 0;
   return { currentValue, invested, profitLoss, returnPct };
 }
@@ -243,13 +317,14 @@ export function computeUpcomingObligationsTotal(
     .filter((b) => b.status !== 'paid')
     .reduce((s, b) => s + b.amount, 0);
   const activeSubs = subscriptions
-    .filter((s) => s.status === 'active' && s.billingCycle === 'monthly')
-    .reduce((s, item) => s + item.amount, 0);
+    .filter((s) => s.status === 'active')
+    .reduce((s, item) => s + (item.billingCycle === 'yearly' ? item.amount / 12
+      : item.billingCycle === 'weekly' ? item.amount * 52 / 12 : item.amount), 0);
   const owedLoans = loans
     .filter((l) => l.direction === 'owed_by_me')
-    .reduce((s, l) => s + Math.min(l.remainingAmount, 12500), 0);
+    .reduce((s, l) => s + l.remainingAmount, 0);
 
-  return unpaidBills + activeSubs + owedLoans;
+  return Number((unpaidBills + activeSubs + owedLoans).toFixed(2));
 }
 
 export function compute30DayForecast(data: LedgerDataset, monthKey: string) {

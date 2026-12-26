@@ -1,38 +1,45 @@
 import { useState } from 'react';
 import { useLedger } from '../../store/LedgerContext';
 import { Modal } from '../ui/Modal';
+import { createPinVerifier } from '../../lib/pinSecurity';
 
 export function SecurityModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { data, updateProfile, showToast } = useLedger();
   const [pinInput, setPinInput] = useState('');
 
-  const handleTogglePin = (checked: boolean) => {
-    if (checked && !data.profile.pinHash && pinInput.length < 4) {
-      updateProfile({ pinEnabled: true, pinHash: '1234' });
-      showToast('PIN lock enabled (default PIN: 1234 — update below)', 'info');
-    } else {
-      updateProfile({ pinEnabled: checked });
-      showToast(checked ? 'PIN lock enabled' : 'PIN lock disabled', 'info');
+  const handleTogglePin = async (checked: boolean) => {
+    if (checked && !data.profile.pinHash) {
+      if (!/^\d{4,6}$/.test(pinInput)) {
+        showToast('Enter a 4 to 6 digit PIN below before enabling the lock.', 'error');
+        return;
+      }
+      try {
+        const pinHash = await createPinVerifier(pinInput);
+        updateProfile({ pinEnabled: true, pinHash });
+        setPinInput('');
+        showToast('PIN lock enabled', 'success');
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : 'Could not save PIN securely.', 'error');
+      }
+      return;
     }
+    updateProfile({ pinEnabled: checked });
+    showToast(checked ? 'PIN lock enabled' : 'PIN lock disabled', 'info');
   };
 
-  const handleSavePin = () => {
+  const handleSavePin = async () => {
     if (!/^\d{4,6}$/.test(pinInput)) {
       showToast('PIN must be 4 to 6 numeric digits', 'error');
       return;
     }
-    updateProfile({ pinEnabled: true, pinHash: pinInput });
-    setPinInput('');
-    showToast('PIN updated', 'success');
-  };
-
-  const handleBiometricToggle = async (checked: boolean) => {
-    if (checked && typeof window !== 'undefined' && !('PublicKeyCredential' in window)) {
-      showToast('WebAuthn biometrics are not supported in this browser.', 'error');
-      return;
+    try {
+      const pinHash = await createPinVerifier(pinInput);
+      updateProfile({ pinEnabled: true, pinHash });
+      setPinInput('');
+      showToast('PIN updated', 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Could not save PIN securely.', 'error');
     }
-    updateProfile({ biometricEnabled: checked });
-    showToast(checked ? 'Biometrics / passkey unlock enabled' : 'Biometrics disabled', 'info');
   };
 
   return (
@@ -55,7 +62,7 @@ export function SecurityModal({ open, onClose }: { open: boolean; onClose: () =>
           <span className="text-[14px]">PIN lock</span>
         </label>
 
-        {data.profile.pinEnabled && (
+        {(data.profile.pinEnabled || !data.profile.pinHash) && (
           <div className="flex items-center gap-2 pl-7">
             <input
               type="password"
@@ -75,17 +82,15 @@ export function SecurityModal({ open, onClose }: { open: boolean; onClose: () =>
         <label className="flex items-center gap-3 cursor-pointer">
           <input
             type="checkbox"
-            checked={data.profile.biometricEnabled}
-            onChange={(e) => handleBiometricToggle(e.target.checked)}
+            checked={false}
+            disabled
             className="w-4 h-4 accent-[#6447dc]"
           />
           <span className="text-[14px]">Biometrics / passkey</span>
         </label>
 
         <p className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          {typeof window !== 'undefined' && 'PublicKeyCredential' in window
-            ? 'WebAuthn passkey/biometric lock is supported in this browser.'
-            : 'Biometric hardware check unavailable; falls back to PIN lock.'}
+          Passkey verification is not configured yet. PIN lock uses secure, salted hashing.
         </p>
 
         <button

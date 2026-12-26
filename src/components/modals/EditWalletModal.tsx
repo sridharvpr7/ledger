@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { Modal } from '../ui/Modal';
-import { CategoryIcon } from '../ui/CategoryIcon';
+import { IconColorPicker, IconColorPreview } from '../ui/IconColorPicker';
 import {
   WALLET_COLOR_OPTIONS,
   WALLET_ICON_OPTIONS,
@@ -32,6 +32,9 @@ export function EditWalletModal({
   const [icon, setIcon] = useState('wallet');
   const [color, setColor] = useState('#6447DC');
   const [balanceInput, setBalanceInput] = useState('0');
+  const [creditLimitInput, setCreditLimitInput] = useState('');
+  const [statementDayInput, setStatementDayInput] = useState('15');
+  const [dueDayInput, setDueDayInput] = useState('5');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const submittingRef = useRef(false);
@@ -43,6 +46,11 @@ export function EditWalletModal({
     setIcon(wallet.icon || 'wallet');
     setColor(wallet.color || '#6447DC');
     setBalanceInput(String(wallet.balance));
+    setCreditLimitInput(
+      wallet.creditLimit !== undefined ? String(wallet.creditLimit) : '',
+    );
+    setStatementDayInput(String(wallet.statementDay ?? 15));
+    setDueDayInput(String(wallet.dueDay ?? 5));
     setError(null);
     setSaving(false);
     submittingRef.current = false;
@@ -68,6 +76,9 @@ export function EditWalletModal({
       icon,
       color,
       balanceInput,
+      creditLimitInput: type === 'credit_card' ? creditLimitInput : undefined,
+      statementDayInput: type === 'credit_card' ? statementDayInput : undefined,
+      dueDayInput: type === 'credit_card' ? dueDayInput : undefined,
       allowBalanceEdit: !hasTransactions,
       existingWallets,
     });
@@ -89,6 +100,9 @@ export function EditWalletModal({
         icon: validation.icon,
         color: validation.color,
         balance: !hasTransactions ? (validation.balance ?? wallet.balance) : wallet.balance,
+        creditLimit: validation.type === 'credit_card' ? validation.creditLimit : undefined,
+        statementDay: validation.type === 'credit_card' ? validation.statementDay : undefined,
+        dueDay: validation.type === 'credit_card' ? validation.dueDay : undefined,
       });
       if (res?.error) {
         setError(res.error);
@@ -115,32 +129,19 @@ export function EditWalletModal({
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         {/* Live Preview */}
-        <div
-          className="flex items-center justify-between gap-3 rounded-2xl p-3.5"
-          style={{
-            background: `linear-gradient(135deg, ${color}18 0%, var(--field) 75%)`,
-            border: '1px solid var(--edge)',
-          }}
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <CategoryIcon icon={icon} color={color} boxSize={40} size={18} />
-            <div className="min-w-0">
-              <div className="text-[14.5px] font-semibold truncate">{previewName}</div>
-              <div className="text-[12px]" style={{ color: 'var(--muted)' }}>
-                {typeLabel} · {wallet.currency}
-              </div>
-            </div>
-          </div>
-          <div className="text-[15px] font-bold tabular-nums shrink-0">
-            {formatMoney(
-              !hasTransactions && Number.isFinite(Number(balanceInput || 0))
-                ? Number(balanceInput || 0)
-                : wallet.balance,
-              wallet.currency,
-              { masked },
-            )}
-          </div>
-        </div>
+        <IconColorPreview
+          icon={icon}
+          color={color}
+          title={previewName}
+          subtitle={`${typeLabel} · ${wallet.currency}`}
+          rightText={formatMoney(
+            !hasTransactions && Number.isFinite(Number(balanceInput || 0))
+              ? Number(balanceInput || 0)
+              : wallet.balance,
+            wallet.currency,
+            { masked },
+          )}
+        />
 
         {/* Wallet Name */}
         <div>
@@ -234,64 +235,89 @@ export function EditWalletModal({
           )}
         </div>
 
-        {/* Wallet Icon */}
-        <div>
-          <div className="text-[12px] mb-1.5" style={{ color: 'var(--muted)' }}>
-            Wallet icon
+        {type === 'credit_card' && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label
+                htmlFor="edit-wallet-credit-limit"
+                className="block text-[12px] mb-1.5"
+                style={{ color: 'var(--muted)' }}
+              >
+                Credit limit ({wallet.currency})
+              </label>
+              <input
+                id="edit-wallet-credit-limit"
+                type="number"
+                step="0.01"
+                min="0"
+                value={creditLimitInput}
+                onChange={(e) => {
+                  setCreditLimitInput(e.target.value);
+                  if (error) setError(null);
+                }}
+                placeholder="e.g. 100000"
+                disabled={saving}
+                className="ledger-field"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="edit-wallet-statement-day"
+                className="block text-[12px] mb-1.5"
+                style={{ color: 'var(--muted)' }}
+              >
+                Statement day (1–28)
+              </label>
+              <input
+                id="edit-wallet-statement-day"
+                type="number"
+                min="1"
+                max="28"
+                value={statementDayInput}
+                onChange={(e) => {
+                  setStatementDayInput(e.target.value);
+                  if (error) setError(null);
+                }}
+                disabled={saving}
+                className="ledger-field"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="edit-wallet-due-day"
+                className="block text-[12px] mb-1.5"
+                style={{ color: 'var(--muted)' }}
+              >
+                Due day (1–28)
+              </label>
+              <input
+                id="edit-wallet-due-day"
+                type="number"
+                min="1"
+                max="28"
+                value={dueDayInput}
+                onChange={(e) => {
+                  setDueDayInput(e.target.value);
+                  if (error) setError(null);
+                }}
+                disabled={saving}
+                className="ledger-field"
+              />
+            </div>
           </div>
-          <div className="grid grid-cols-5 sm:grid-cols-9 gap-2">
-            {WALLET_ICON_OPTIONS.map((opt) => {
-              const selected = icon === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  disabled={saving}
-                  onClick={() => setIcon(opt.id)}
-                  aria-label={`Select icon ${opt.label}`}
-                  aria-pressed={selected}
-                  title={opt.label}
-                  className="flex items-center justify-center p-1.5 rounded-xl min-h-[42px] transition-colors"
-                  style={{
-                    background: selected ? `${color}22` : 'var(--field)',
-                    border: selected ? `1.5px solid ${color}` : '1px solid var(--edge)',
-                  }}
-                >
-                  <CategoryIcon icon={opt.id} color={color} boxSize={28} size={15} />
-                </button>
-              );
-            })}
-          </div>
-        </div>
+        )}
 
-        {/* Wallet Color */}
-        <div>
-          <div className="text-[12px] mb-1.5" style={{ color: 'var(--muted)' }}>
-            Wallet color
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            {colorPalette.map((c) => {
-              const selected = color.toLowerCase() === c.toLowerCase();
-              return (
-                <button
-                  key={c}
-                  type="button"
-                  disabled={saving}
-                  onClick={() => setColor(c)}
-                  aria-label={`Select color ${c}`}
-                  aria-pressed={selected}
-                  className="w-8 h-8 min-h-0 rounded-full transition-transform"
-                  style={{
-                    backgroundColor: c,
-                    outline: selected ? '2px solid var(--text)' : 'none',
-                    outlineOffset: 2,
-                    transform: selected ? 'scale(1.08)' : undefined,
-                  }}
-                />
-              );
-            })}
-          </div>
-        </div>
+        <IconColorPicker
+          icon={icon}
+          onChangeIcon={setIcon}
+          color={color}
+          onChangeColor={setColor}
+          iconOptions={WALLET_ICON_OPTIONS}
+          colorOptions={colorPalette}
+          iconLabel="Wallet icon"
+          colorLabel="Wallet color"
+          disabled={saving}
+        />
 
         {error && (
           <p role="alert" className="text-[13px]" style={{ color: 'var(--neg)' }}>

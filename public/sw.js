@@ -6,7 +6,7 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL).catch(() => undefined))
+      .then((cache) => cache.addAll(APP_SHELL))
       .then(() => self.skipWaiting()),
   );
 });
@@ -16,7 +16,7 @@ self.addEventListener('activate', (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
+        Promise.all(keys.filter((k) => k.startsWith('expensa-shell-') && k !== CACHE_NAME).map((k) => caches.delete(k))),
       )
       .then(() => self.clients.claim()),
   );
@@ -27,6 +27,18 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/rest/') || url.pathname.startsWith('/auth/')) return;
+
+  // Content-hashed build assets can be served immediately from the shell.
+  if (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/brand/')) {
+    event.respondWith(caches.open(CACHE_NAME).then(async (cache) => {
+      const cached = await cache.match(event.request, { ignoreVary: true });
+      if (cached) return cached;
+      const response = await fetch(event.request);
+      if (response.ok) await cache.put(event.request, response.clone());
+      return response;
+    }));
+    return;
+  }
 
   event.respondWith(
     fetch(event.request)

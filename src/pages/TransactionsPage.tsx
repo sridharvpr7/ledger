@@ -2,7 +2,13 @@ import { useMemo, useState } from 'react';
 import { FileImage, Pencil, Search, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { useLedger } from '../store/LedgerContext';
 import { formatDateShort, formatMoney, formatTimeShort } from '../lib/format';
+import {
+  computeDeleteTransactionDeltas,
+  evaluateNegativeBalanceImpact,
+  type NegativeBalanceImpactItem,
+} from '../lib/balancePolicy';
 import { CategoryIcon } from '../components/ui/CategoryIcon';
+import { NegativeBalanceConfirmModal } from '../components/modals/NegativeBalanceConfirmModal';
 import type { Transaction, TransactionType } from '../types/ledger';
 
 export function TransactionsPage({
@@ -17,6 +23,22 @@ export function TransactionsPage({
   const [walletFilter, setWalletFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'oldest' | 'highest' | 'lowest'>('newest');
+  const [negConfirm, setNegConfirm] = useState<{
+    items: NegativeBalanceImpactItem[];
+    txId: string;
+  } | null>(null);
+
+  const handleRequestDelete = (tx: Transaction) => {
+    const impact = evaluateNegativeBalanceImpact(
+      data.wallets,
+      computeDeleteTransactionDeltas(tx),
+    );
+    if (impact.requiresConfirmation) {
+      setNegConfirm({ items: impact.affectedWallets, txId: tx.id });
+      return;
+    }
+    deleteTransaction(tx.id);
+  };
 
   const currency = data.profile.currency;
   const masked = data.profile.maskAmounts;
@@ -206,6 +228,8 @@ export function TransactionsPage({
                           <button
                             type="button"
                             onClick={() => onEditTransaction(tx)}
+                            disabled={Boolean(tx.financialRecordId)}
+                            title={tx.financialRecordId ? 'Linked payment requires a reversal' : 'Edit transaction'}
                             aria-label={`Edit ${tx.description}`}
                             className="w-8 h-8 min-h-0 rounded-lg opacity-70 hover:opacity-100"
                             style={{ color: 'var(--muted)' }}
@@ -214,7 +238,9 @@ export function TransactionsPage({
                           </button>
                           <button
                             type="button"
-                            onClick={() => deleteTransaction(tx.id)}
+                            onClick={() => handleRequestDelete(tx)}
+                            disabled={Boolean(tx.financialRecordId)}
+                            title={tx.financialRecordId ? 'Linked payment requires a reversal' : 'Delete transaction'}
                             aria-label={`Delete ${tx.description}`}
                             className="w-8 h-8 min-h-0 rounded-lg opacity-70 hover:opacity-100"
                             style={{ color: 'var(--neg)' }}
@@ -287,6 +313,19 @@ export function TransactionsPage({
           </div>
         </section>
       )}
+      <NegativeBalanceConfirmModal
+        open={Boolean(negConfirm)}
+        items={negConfirm?.items ?? []}
+        masked={masked}
+        actionLabel="transaction deletion"
+        onCancel={() => setNegConfirm(null)}
+        onConfirm={() => {
+          if (!negConfirm) return;
+          const id = negConfirm.txId;
+          setNegConfirm(null);
+          deleteTransaction(id, { allowNegative: true });
+        }}
+      />
     </div>
   );
 }

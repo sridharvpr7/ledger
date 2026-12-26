@@ -1,30 +1,38 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowLeftRight,
   ArrowRight,
   ArrowUpRight,
   ChevronRight,
   Clock,
+  CreditCard,
   Eye,
   EyeOff,
   FileText,
+  Grid3X3,
   Sparkles,
   TrendingUp,
   Wallet as WalletIcon,
 } from 'lucide-react';
 import { useLedger } from '../store/LedgerContext';
-import { formatDayMonth, formatMoney, formatTimeShort } from '../lib/format';
+import { formatDateShort, formatDayMonth, formatMoney, formatTimeShort } from '../lib/format';
+import {
+  computeCreditCardSummary,
+  computeWalletShortfalls,
+} from '../lib/balancePolicy';
 import {
   computeBudgetProgress,
   computeCashFlowSeries,
   computeMonthlySummary,
   computeNetWorth,
+  computeOverallBudgetProgress,
   computeSpendingBreakdown,
-  computeTotalBalance,
   computeInvestmentSummary,
 } from '../lib/finance';
 import { generateInsights } from '../lib/aiInsights';
+import { availableChallengeBalance, savedCents } from '../lib/savingChallenges';
 import { CategoryIcon } from '../components/ui/CategoryIcon';
 import { CashFlowAreaChart, DonutChart } from '../components/ui/Charts';
 import { DEFAULT_INVESTMENT_TRACKING_SETTINGS } from '../features/investments/types/market';
@@ -43,11 +51,17 @@ export function OverviewPage({
   const currency = data.profile.currency;
   const masked = data.profile.maskAmounts;
 
-  const totalBalance = computeTotalBalance(data.wallets);
+  const totalBalance = availableChallengeBalance(data.wallets, data.savingChallenges ?? []);
+  const challengeSavings = new Map<string, number>();
+  for (const challenge of data.savingChallenges ?? []) {
+    challengeSavings.set(challenge.currency, (challengeSavings.get(challenge.currency) ?? 0) + savedCents(challenge));
+  }
+  if (!challengeSavings.size) challengeSavings.set(currency, 0);
   const summary = computeMonthlySummary(data.transactions, selectedMonth);
   const cashFlowSeries = computeCashFlowSeries(data.transactions, selectedMonth, cashFlowRange);
   const breakdown = computeSpendingBreakdown(data.transactions, data.categories, selectedMonth);
   const budgets = computeBudgetProgress(data.budgets, data.transactions, data.categories, selectedMonth);
+  const overallBudget = computeOverallBudgetProgress(data.budgets, data.transactions, selectedMonth);
   const netWorth = computeNetWorth(
     data.wallets,
     data.investments,
@@ -63,6 +77,10 @@ export function OverviewPage({
 
   const catMap = new Map(data.categories.map((c) => [c.id, c]));
   const walletMap = new Map(data.wallets.map((w) => [w.id, w]));
+  const walletShortfalls = computeWalletShortfalls(data.wallets);
+  const creditCards = data.wallets
+    .filter((w) => w.type === 'credit_card')
+    .map((w) => computeCreditCardSummary(w, data.transactions));
 
   const recentTx = [...data.transactions]
     .sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime())
@@ -73,6 +91,66 @@ export function OverviewPage({
 
   return (
     <div className="space-y-5">
+      {walletShortfalls.length > 0 && (
+        <section
+          role="alert"
+          aria-label="Negative balance alerts"
+          className="ledger-card p-4 md:p-5 space-y-3"
+          style={{
+            background: 'var(--neg-soft)',
+            border: '1px solid rgba(255, 126, 145, 0.45)',
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <AlertTriangle size={18} style={{ color: 'var(--neg)' }} />
+              <div>
+                <h2 className="text-[15px] font-semibold">Negative balance alert</h2>
+                <p className="text-[12px]" style={{ color: 'var(--muted)' }}>
+                  Add income or transfer funds to clear your wallet shortfall.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onQuickTransaction('income')}
+                className="ledger-btn-secondary min-h-[34px] text-[12px] px-3"
+              >
+                Add income
+              </button>
+              <button
+                type="button"
+                onClick={() => setRoute('wallets')}
+                className="ledger-btn-secondary min-h-[34px] text-[12px] px-3"
+              >
+                Wallets
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {walletShortfalls.map(({ wallet, shortfall }) => (
+              <div
+                key={wallet.id}
+                className="rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2"
+                style={{ background: 'var(--panel)', border: '1px solid var(--edge)' }}
+              >
+                <span className="text-[13.5px] font-medium truncate">{wallet.name}</span>
+                <span className="text-[13px] font-semibold tabular-nums shrink-0" style={{ color: 'var(--neg)' }}>
+                  Shortfall {formatMoney(shortfall, wallet.currency, { masked })}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <button type="button" className="ledger-card p-4 w-full justify-between text-left"
+        onClick={() => setRoute('saving-challenges')}>
+        <span className="inline-flex items-center gap-3"><Grid3X3 size={20} style={{ color: 'var(--accent)' }} />
+          <span>Money saving challenge</span></span><ChevronRight size={18} />
+      </button>
       {/* Row 1: Hero Gradient Balance Card + My Wallets */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div
@@ -110,15 +188,24 @@ export function OverviewPage({
               </button>
             </div>
 
-            <div className="text-[34px] md:text-[42px] font-bold tracking-tight tabular-nums mt-1">
-              {formatMoney(totalBalance, currency, { masked })}
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 mt-1">
+              <div className="text-[34px] md:text-[42px] font-bold tracking-tight tabular-nums">
+                {formatMoney(totalBalance, currency, { masked })}
+              </div>
+              <div className="rounded-xl bg-white/15 px-3 py-2">
+                <div className="text-[12px] text-white/85">Challenge savings</div>
+                {[...challengeSavings].map(([code, cents]) => <div key={code} className="font-semibold tabular-nums">
+                  {masked ? '••••' : new Intl.NumberFormat(code === 'INR' ? 'en-IN' : 'en-US',
+                    { style: 'currency', currency: code }).format(cents / 100)}
+                </div>)}
+              </div>
             </div>
 
             <div className="inline-flex items-center gap-2 mt-2">
               <span className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-0.5 text-[11.5px] font-medium">
                 <TrendingUp size={12} /> Savings rate {summary.savingsRate}%
               </span>
-              <span className="text-[12px] text-white/80">across your wallets</span>
+              <span className="text-[12px] text-white/80">available after challenge savings</span>
             </div>
           </div>
 
@@ -188,6 +275,55 @@ export function OverviewPage({
           </div>
         </section>
       </div>
+
+      {creditCards.length > 0 && (
+        <section className="ledger-card p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CreditCard size={17} style={{ color: 'var(--accent)' }} />
+              <h2>Credit cards</h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRoute('wallets')}
+              className="min-h-0 text-[13px] font-medium"
+              style={{ color: 'var(--accent)' }}
+            >
+              Manage <ArrowRight size={14} />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {creditCards.map((cc) => (
+              <div
+                key={cc.wallet.id}
+                className="rounded-xl p-3.5 space-y-2"
+                style={{ background: 'var(--field)', border: '1px solid var(--edge)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[13.5px] font-semibold truncate">{cc.wallet.name}</span>
+                  <span className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                    Due {formatDateShort(cc.nextDueDate)}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-2 text-[12px] tabular-nums">
+                  <span style={{ color: 'var(--muted)' }}>
+                    Avail{' '}
+                    <strong style={{ color: 'var(--text)' }}>
+                      {formatMoney(cc.availableCredit, cc.wallet.currency, { masked })}
+                    </strong>
+                  </span>
+                  <span style={{ color: 'var(--muted)' }}>
+                    Stmt due{' '}
+                    <strong style={{ color: cc.statementOutstanding > 0 ? 'var(--warn)' : 'var(--text)' }}>
+                      {formatMoney(cc.statementOutstanding, cc.wallet.currency, { masked })}
+                    </strong>
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Row 2: Quick Actions */}
       <div className="grid grid-cols-4 gap-2.5 md:gap-3.5">
@@ -523,7 +659,51 @@ export function OverviewPage({
             </button>
           </div>
           <div className="space-y-4">
-            {budgets.length === 0 ? (
+            {overallBudget && (
+              <div
+                className="rounded-xl p-3"
+                style={{ background: 'var(--field)', border: '1px solid var(--edge)' }}
+              >
+                <div className="flex items-center justify-between text-[13px] mb-1.5">
+                  <span className="font-semibold">Overall Monthly Budget</span>
+                  <span
+                    className="tabular-nums text-[12px] font-medium"
+                    style={{
+                      color:
+                        overallBudget.status === 'over'
+                          ? 'var(--neg)'
+                          : overallBudget.status === 'near_limit'
+                            ? 'var(--warn)'
+                            : 'var(--accent)',
+                    }}
+                  >
+                    {overallBudget.percentage}%
+                  </span>
+                </div>
+                <div className="h-2 rounded-full overflow-hidden" style={{ background: 'var(--surface)' }}>
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${Math.min(100, overallBudget.percentage)}%`,
+                      background:
+                        overallBudget.status === 'over'
+                          ? 'var(--neg)'
+                          : overallBudget.status === 'near_limit'
+                            ? 'var(--warn)'
+                            : 'var(--accent)',
+                    }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11.5px] mt-1.5 tabular-nums" style={{ color: 'var(--muted)' }}>
+                  <span>
+                    {formatMoney(overallBudget.spent, currency, { masked })} of{' '}
+                    {formatMoney(overallBudget.budget.amount, currency, { masked })}
+                  </span>
+                  <span>{formatMoney(overallBudget.remaining, currency, { masked })} left</span>
+                </div>
+              </div>
+            )}
+            {budgets.length === 0 && !overallBudget ? (
               <p className="text-[13px]" style={{ color: 'var(--muted)' }}>
                 No budgets set for this month.
               </p>

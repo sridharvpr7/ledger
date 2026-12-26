@@ -250,12 +250,12 @@ describe('Telegram Smart Transactions — Settings UI Confirmation Toggle', () =
     localStorage.clear();
   });
 
-  it('defaults Transaction Confirmation ON and toggles to OFF with 30-second Undo description', () => {
+  it('defaults Transaction Confirmation ON and toggles to OFF with 30-second Undo description', async () => {
     render(<App skipSplash />);
     fireEvent.click(screen.getByRole('button', { name: /explore demo/i }));
     fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0]);
 
-    const toggle = screen.getByRole('checkbox', { name: /transaction confirmation/i });
+    const toggle = await screen.findByRole('checkbox', { name: /transaction confirmation/i }, { timeout: 10000 });
     expect(toggle).toBeChecked();
 
     expect(

@@ -7,9 +7,11 @@ import type {
   Category,
   CurrencyCode,
   Goal,
+  GoalTransaction,
   Investment,
   LedgerDataset,
   Loan,
+  LoanTransaction,
   Profile,
   PushSubscriptionRecord,
   ReceiptScanRecord,
@@ -29,8 +31,10 @@ import type {
 } from '../features/investments/types/market';
 import { DEFAULT_EXPENSE_CATEGORIES, DEFAULT_INCOME_CATEGORIES } from '../data/defaultData';
 import { detectUserTimezone } from './reminders';
-import { loadOfflineQueue, saveOfflineQueue, type OfflineMutation } from './syncEngine';
+import { acknowledgeOfflineMutation, enqueueOfflineMutation, isLegacyFinancialMutation, loadOfflineQueue, type OfflineMutation } from './syncEngine';
 import { supabase } from './supabase';
+import type { SavingChallenge } from './savingChallenges';
+import { resolveUserMediaUrl, storageValueForMedia } from './mediaStorage';
 
 export function newUuid(): string {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
@@ -96,6 +100,8 @@ async function fetchOrSeedUserDatasetImpl(
     mfTxRes,
     stockTxRes,
     watchlistRes,
+    goalTxRes,
+    loanTxRes,
   ] = await Promise.all([
     supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
     supabase.from('wallets').select('*').eq('user_id', userId).order('sort_order'),
@@ -119,7 +125,16 @@ async function fetchOrSeedUserDatasetImpl(
     supabase.from('user_mutual_fund_transactions').select('*').eq('user_id', userId).order('tx_date', { ascending: false }),
     supabase.from('user_stock_transactions').select('*').eq('user_id', userId).order('tx_date', { ascending: false }),
     supabase.from('user_stock_watchlists').select('*').eq('user_id', userId).order('created_at', { ascending: false }),
+    supabase.from('goal_transactions').select('*').eq('user_id', userId).order('occurred_at', { ascending: false }),
+    supabase.from('loan_transactions').select('*').eq('user_id', userId).order('occurred_at', { ascending: false }),
   ]);
+
+  // A failed read must never be interpreted as an empty account.
+  const failedRead = [profileRes, walletsRes, categoriesRes, txRes, budgetsRes, goalsRes,
+    alRes, invRes, subsRes, billsRes, loansRes, notifRes, remindersRes, pushSubsRes,
+    deliveryLogsRes, tgConnRes, tgPrefsRes, receiptScansRes, invSettingsRes,
+    mfTxRes, stockTxRes, watchlistRes, goalTxRes, loanTxRes].find(result => result.error);
+  if (failedRead?.error) throw new Error(failedRead.error.message);
 
   let profileRow = profileRes.data;
   const isNewProfile = !profileRow;
@@ -139,8 +154,9 @@ async function fetchOrSeedUserDatasetImpl(
       pin_enabled: false,
       biometric_enabled: false,
     };
-    const { data: created } = await supabase.from('profiles').upsert(insertProfile).select().single();
-    profileRow = created ?? insertProfile;
+    const { data: created, error } = await supabase.from('profiles').upsert(insertProfile).select().single();
+    if (error || !created) throw new Error(error?.message ?? 'Could not create profile');
+    profileRow = created;
   }
 
   let walletRows = walletsRes.data ?? [];
@@ -156,8 +172,9 @@ async function fetchOrSeedUserDatasetImpl(
       icon: 'banknote',
       sort_order: 1,
     };
-    const { data: createdWal } = await supabase.from('wallets').insert(defaultWallet).select();
-    walletRows = createdWal ?? [defaultWallet];
+    const { data: createdWal, error } = await supabase.from('wallets').insert(defaultWallet).select();
+    if (error || !createdWal?.length) throw new Error(error?.message ?? 'Could not create wallet');
+    walletRows = createdWal;
   }
 
   // Only seed default categories once when a brand-new profile is created.
@@ -184,8 +201,9 @@ async function fetchOrSeedUserDatasetImpl(
         sort_order: c.sortOrder,
       })),
     ];
-    const { data: createdCats } = await supabase.from('categories').insert(seeds).select();
-    categoryRows = createdCats ?? seeds;
+    const { data: createdCats, error } = await supabase.from('categories').insert(seeds).select();
+    if (error || !createdCats) throw new Error(error?.message ?? 'Could not create categories');
+    categoryRows = createdCats;
   }
 
   const profile: Profile = {
@@ -193,7 +211,7 @@ async function fetchOrSeedUserDatasetImpl(
     fullName: profileRow.full_name ?? fullNameFallback,
     accountLabel: profileRow.account_label ?? 'Personal account',
     email,
-    avatarUrl: profileRow.avatar_url ?? undefined,
+    avatarUrl: await resolveUserMediaUrl(profileRow.avatar_url ?? undefined),
     appearance: (profileRow.appearance as ThemeMode) ?? 'dark',
     currency: (profileRow.currency as CurrencyCode) ?? 'INR',
     firstDayOfWeek: (profileRow.first_day_of_week as 'sunday' | 'monday') ?? 'sunday',
@@ -217,6 +235,13 @@ async function fetchOrSeedUserDatasetImpl(
     type: w.type,
     currency: w.currency,
     balance: Number(w.balance),
+    ...(w.credit_limit !== null && w.credit_limit !== undefined
+      ? { creditLimit: Number(w.credit_limit) }
+      : {}),
+    ...(w.statement_day !== null && w.statement_day !== undefined
+      ? { statementDay: Number(w.statement_day) }
+      : {}),
+    ...(w.due_day !== null && w.due_day !== undefined ? { dueDay: Number(w.due_day) } : {}),
     color: w.color,
     icon: w.icon,
     sortOrder: Number(w.sort_order),
@@ -247,16 +272,24 @@ async function fetchOrSeedUserDatasetImpl(
     isRecurring: Boolean(t.is_recurring),
     recurringInterval: t.recurring_interval ?? undefined,
     receiptName: t.receipt_url ?? undefined,
+    financialRecordId: t.financial_record_id ?? undefined,
+    financialRecordKind: t.financial_record_kind === 'bill' || t.financial_record_kind === 'loan' || t.financial_record_kind === 'challenge'
+      ? t.financial_record_kind : undefined,
   }));
 
   const budgets: Budget[] = (budgetsRes.data ?? []).map((b) => ({
     id: b.id,
-    categoryId: b.category_id,
+    categoryId: b.category_id ?? undefined,
+    isOverall: Boolean(b.is_overall),
     amount: Number(b.amount),
     monthKey: b.month_key,
+    startDate: b.start_date ?? undefined,
+    endDate: b.end_date ?? undefined,
   }));
 
-  const goals: Goal[] = (goalsRes.data ?? []).map((g) => ({
+  const savingChallenges = (goalsRes.data ?? []).filter(g => g.challenge_data)
+    .map(g => g.challenge_data as SavingChallenge);
+  const goals: Goal[] = await Promise.all((goalsRes.data ?? []).filter(g => !g.challenge_data).map(async (g) => ({
     id: g.id,
     name: g.name,
     icon: g.icon,
@@ -264,6 +297,21 @@ async function fetchOrSeedUserDatasetImpl(
     targetAmount: Number(g.target_amount),
     currentAmount: Number(g.current_amount),
     targetDate: g.target_date ?? undefined,
+    description: g.description ?? undefined,
+    imageUrl: await resolveUserMediaUrl(g.image_url ?? undefined),
+    appliedContributionIds: Object.keys(g.contribution_receipts ?? {}),
+  })));
+
+  const goalTransactions: GoalTransaction[] = (goalTxRes.data ?? []).map((gt) => ({
+    id: gt.id,
+    goalId: gt.goal_id,
+    walletId: gt.wallet_id ?? undefined,
+    type: gt.type,
+    amount: Number(gt.amount),
+    note: gt.note ?? undefined,
+    previousBalance: Number(gt.previous_balance),
+    newBalance: Number(gt.new_balance),
+    occurredAt: gt.occurred_at,
   }));
 
   const assetsLiabilities: AssetLiability[] = (alRes.data ?? []).map((a) => ({
@@ -316,8 +364,28 @@ async function fetchOrSeedUserDatasetImpl(
     direction: l.direction,
     totalAmount: Number(l.total_amount),
     remainingAmount: Number(l.remaining_amount),
+    interestRate: l.interest_rate !== null && l.interest_rate !== undefined ? Number(l.interest_rate) : undefined,
+    interestRatePeriod: l.interest_rate_period ?? undefined,
+    calculationMethod: l.calculation_method ?? undefined,
+    durationMonths: l.duration_months !== null && l.duration_months !== undefined ? Number(l.duration_months) : undefined,
+    startDate: l.start_date ?? undefined,
+    nextPaymentDate: l.next_payment_date ?? undefined,
+    description: l.description ?? undefined,
     dueDate: l.due_date ?? undefined,
     walletId: l.wallet_id ?? undefined,
+  }));
+
+  const loanTransactions: LoanTransaction[] = (loanTxRes.data ?? []).map((lt) => ({
+    id: lt.id,
+    loanId: lt.loan_id,
+    walletId: lt.wallet_id ?? undefined,
+    txType: lt.tx_type,
+    amount: Number(lt.amount),
+    principalAmount: Number(lt.principal_amount),
+    interestAmount: Number(lt.interest_amount),
+    remainingBalance: Number(lt.remaining_balance),
+    description: lt.description ?? undefined,
+    occurredAt: lt.occurred_at,
   }));
 
   const notifications: AppNotification[] = (notifRes.data ?? []).map((n) => ({
@@ -327,6 +395,8 @@ async function fetchOrSeedUserDatasetImpl(
     kind: n.kind,
     isRead: Boolean(n.is_read),
     actionRoute: (n.action_route as AppRoute) ?? undefined,
+    dedupeKey: n.dedupe_key ?? undefined,
+    entityId: n.entity_id ?? undefined,
     createdAt: n.created_at,
   }));
 
@@ -473,11 +543,14 @@ async function fetchOrSeedUserDatasetImpl(
     transactions,
     budgets,
     goals,
+    goalTransactions,
+    savingChallenges,
     assetsLiabilities,
     investments,
     subscriptions,
     bills,
     loans,
+    loanTransactions,
     notifications,
     reminders,
     pushSubscriptions,
@@ -491,18 +564,112 @@ async function fetchOrSeedUserDatasetImpl(
   };
 }
 
-export async function flushOfflineQueue(userId: string): Promise<number> {
+const activeQueueFlushes = new Map<string, Promise<number>>();
+
+export interface PendingTransactionReview {
+  mutation: OfflineMutation;
+  cloud: Record<string, unknown> | null;
+}
+
+export async function reviewPendingTransaction(userId: string): Promise<PendingTransactionReview> {
+  if (!supabase) throw new Error('Cloud sync is unavailable');
+  const mutation = loadOfflineQueue(userId)[0];
+  if (mutation?.table !== 'ledger_transaction') throw new Error('The first pending change is not a transaction');
+  const { data, error } = await supabase.from('transactions').select('*')
+    .eq('id', mutation.payload.id).eq('user_id', userId).maybeSingle();
+  if (error) throw new Error(error.message);
+  return { mutation, cloud: data };
+}
+
+export async function resolvePendingTransaction(
+  userId: string, review: PendingTransactionReview, choice: 'cloud' | 'local',
+): Promise<void> {
+  if (!navigator.locks) throw new Error('This browser cannot coordinate sync');
+  await navigator.locks.request(`expensa-sync-${userId}`, async () => {
+    const queue = loadOfflineQueue(userId);
+    if (JSON.stringify(queue[0]) !== JSON.stringify(review.mutation)) {
+      throw new Error('Pending changes changed. Review them again.');
+    }
+    const related = queue.filter(m => m.table === 'ledger_transaction' && m.payload.id === review.mutation.payload.id);
+    // Retain the original operations even when the user chooses the cloud version.
+    localStorage.setItem(`expensa_sync_archive_${userId}_${newUuid()}`,
+      JSON.stringify({ archivedAt: new Date().toISOString(), choice, related, cloud: review.cloud }));
+    if (choice === 'cloud') {
+      related.forEach(m => acknowledgeOfflineMutation(userId, m));
+    } else if (!review.cloud && review.mutation.operation === 'delete') {
+      related.forEach(m => acknowledgeOfflineMutation(userId, m));
+    } else {
+      const { expected: _expected, ...mutation } = review.mutation;
+      enqueueOfflineMutation(userId, { ...mutation, ...(review.cloud ? { expected: review.cloud } : {}) });
+    }
+  });
+}
+
+export function flushOfflineQueue(userId: string): Promise<number> {
+  const active = activeQueueFlushes.get(userId);
+  if (active) return active;
+  if (!navigator.locks) {
+    return Promise.reject(new Error('This browser cannot coordinate background sync. Pending changes are retained.'));
+  }
+  const flush = (async () => await navigator.locks.request(`expensa-sync-${userId}`, () => flushQueueSnapshot(userId)))()
+    .finally(() => activeQueueFlushes.delete(userId));
+  activeQueueFlushes.set(userId, flush);
+  return flush;
+}
+
+async function flushQueueSnapshot(userId: string): Promise<number> {
   if (!supabase || !userId) return 0;
-  const queue = loadOfflineQueue(userId);
-  if (queue.length === 0) return 0;
-
-  const remaining: OfflineMutation[] = [];
   let flushed = 0;
-
-  for (const item of queue) {
+  while (true) {
+    const item = loadOfflineQueue(userId)[0];
+    if (!item) break;
+    if (isLegacyFinancialMutation(userId, item)) {
+      throw new Error('Legacy financial changes need reconciliation before sync. Pending changes are retained.');
+    }
     try {
-      let err: { message: string } | null = null;
-      if (item.operation === 'insert') {
+      let err: { message: string } | null = { message: 'Invalid queued operation' };
+      if (item.table === 'goals' && item.operation === 'delete') {
+        const res = await supabase.rpc('delete_empty_goal', { p_goal: item.payload.id, p_user: userId });
+        err = res.error;
+      } else if (item.table === 'goal_contribution') {
+        const res = await supabase.rpc('apply_goal_contribution', {
+          p_id: item.payload.id, p_user: userId, p_goal: item.payload.goal_id,
+          p_wallet: item.payload.wallet_id ?? null, p_amount: item.payload.amount,
+          ...(item.payload.allow_negative ? { p_allow_negative: true } : {}),
+        });
+        err = res.error;
+      } else if (item.table === 'goals' && item.operation === 'upsert') {
+        const res = await supabase.rpc('create_goal_record', { p_row: item.payload });
+        err = res.error;
+      } else if (item.table === 'financial_edit') {
+        const res = await supabase.rpc('edit_financial_record', {
+          p_kind: item.payload.kind, p_row: item.payload.row, p_expected: item.payload.expected,
+        });
+        err = res.error;
+      } else if ((item.table === 'bills' || item.table === 'loans') && item.operation === 'delete') {
+        const res = await supabase.rpc('delete_financial_record', {
+          p_kind: item.table === 'bills' ? 'bill' : 'loan', p_expected: item.payload,
+        });
+        err = res.error;
+      } else if ((item.table === 'bills' || item.table === 'loans') && item.operation === 'upsert') {
+        const res = await supabase.rpc('create_financial_record', {
+          p_kind: item.table === 'bills' ? 'bill' : 'loan', p_row: item.payload,
+        });
+        err = res.error;
+      } else if (item.table === 'financial_payment') {
+        const res = await supabase.rpc('apply_financial_payment', {
+          p_kind: item.payload.kind, p_record_id: item.payload.record_id,
+          p_transaction: item.payload.transaction,
+        });
+        err = res.error;
+      } else if (item.table === 'ledger_transaction') {
+        const res = await supabase.rpc('apply_ledger_transaction', {
+          p_transaction: item.payload,
+          p_delete: item.operation === 'delete',
+          ...(item.expected ? { p_expected: item.expected } : {}),
+        });
+        err = res.error;
+      } else if (item.operation === 'insert') {
         const res = await supabase.from(item.table).insert(item.payload);
         err = res.error;
       } else if (item.operation === 'upsert') {
@@ -521,17 +688,15 @@ export async function flushOfflineQueue(userId: string): Promise<number> {
         const res = await q;
         err = res.error;
       }
-      if (err) {
-        remaining.push(item);
-      } else {
-        flushed += 1;
-      }
-    } catch {
-      remaining.push(item);
+      // Later writes may depend on this one.
+      if (err) throw new Error(err.message);
+      acknowledgeOfflineMutation(userId, item);
+      flushed += 1;
+    } catch (err) {
+      throw err instanceof Error ? err : new Error('Could not sync pending changes');
     }
   }
 
-  saveOfflineQueue(userId, remaining);
   return flushed;
 }
 
@@ -560,7 +725,7 @@ export function syncProfilePatch(userId: string, patch: Partial<Profile>, onErro
   const row: Record<string, unknown> = {};
   if (patch.fullName !== undefined) row.full_name = patch.fullName;
   if (patch.accountLabel !== undefined) row.account_label = patch.accountLabel;
-  if (patch.avatarUrl !== undefined) row.avatar_url = patch.avatarUrl ?? null;
+  if (patch.avatarUrl !== undefined) row.avatar_url = storageValueForMedia(patch.avatarUrl) ?? null;
   if (patch.appearance !== undefined) row.appearance = patch.appearance;
   if (patch.currency !== undefined) row.currency = patch.currency;
   if (patch.firstDayOfWeek !== undefined) row.first_day_of_week = patch.firstDayOfWeek;

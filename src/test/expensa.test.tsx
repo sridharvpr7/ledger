@@ -225,12 +225,12 @@ describe('EXPENSA — Reminders & Web Push Notifications', () => {
     expect(hasDuplicateDelivery(logs, 'rem-1', '2026-12-20T03:30:00.000Z', 'in_app')).toBe(false);
   });
 
-  it('supports creating, snoozing, completing, and deleting reminders in the UI', () => {
+  it('supports creating, snoozing, completing, and deleting reminders in the UI', async () => {
     render(<App skipSplash />);
     fireEvent.click(screen.getByRole('button', { name: /explore demo/i }));
     fireEvent.click(screen.getAllByRole('button', { name: 'Reminders & alerts' })[0]);
 
-    expect(screen.getByText('BESCOM Electricity Bill')).toBeInTheDocument();
+    expect(await screen.findByText('BESCOM Electricity Bill', {}, { timeout: 10000 })).toBeInTheDocument();
 
     // Complete recurring reminder -> advances to next month
     fireEvent.click(screen.getByRole('button', { name: 'Complete BESCOM Electricity Bill' }));

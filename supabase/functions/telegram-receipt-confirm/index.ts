@@ -54,6 +54,7 @@ Deno.serve(async (req) => {
         categoryId?: string;
         walletId?: string;
         memo?: string;
+        allowNegative?: boolean;
       };
     };
 
@@ -143,6 +144,7 @@ Deno.serve(async (req) => {
         p_amount: amount,
         p_date: dateStr,
         p_memo: memo,
+        p_allow_negative: Boolean(body.overrides?.allowNegative),
       },
     );
 
@@ -150,6 +152,13 @@ Deno.serve(async (req) => {
       console.error('Atomic receipt confirmation failed:', confirmErr);
 
       const message = confirmErr?.message?.toLowerCase() ?? '';
+
+      if (message.includes('negative balance')) {
+        return jsonResponse({
+          error: 'Negative balance confirmation required.',
+          code: 'NEGATIVE_BALANCE_CONFIRMATION_REQUIRED',
+        }, 409);
+      }
 
       if (message.includes('expired')) {
         return jsonResponse({ error: 'Pending receipt confirmation expired.' }, 410);

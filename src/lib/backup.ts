@@ -1,12 +1,16 @@
 import type { LedgerDataset, Transaction } from '../types/ledger';
 
 export function exportLedgerJSON(data: LedgerDataset): string {
+  const { profile, ...records } = data;
   return JSON.stringify(
     {
       app: 'LEDGER',
       version: 1,
       exportedAt: new Date().toISOString(),
-      data,
+      data: {
+        ...records,
+        profile: { ...profile, pinHash: undefined, pinEnabled: false, biometricEnabled: false },
+      },
     },
     null,
     2,

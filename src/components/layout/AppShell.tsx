@@ -11,6 +11,7 @@ import {
   FileText,
   Gem,
   HandCoins,
+  Grid3X3,
   Home,
   LayoutGrid,
   Menu,
@@ -50,6 +51,7 @@ const MAIN_MENU: NavItem[] = [
 const PLANNING_MENU: NavItem[] = [
   { id: 'budgets', label: 'Budgets', icon: PieChart },
   { id: 'goals', label: 'Goals', icon: Target },
+  { id: 'saving-challenges', label: 'Money saving challenge', icon: Grid3X3 },
   { id: 'net-worth', label: 'Net worth', icon: CircleDollarSign },
   { id: 'investments', label: 'Investments', icon: TrendingUp },
   { id: 'subscriptions', label: 'Subscriptions', icon: Gem },
@@ -72,6 +74,7 @@ const PAGE_TITLES: Record<AppRoute, string> = {
   wallets: 'Wallets',
   budgets: 'Budgets',
   goals: 'Goals',
+  'saving-challenges': 'Money saving challenge',
   'net-worth': 'Net worth',
   investments: 'Investments',
   subscriptions: 'Subscriptions',
@@ -197,7 +200,35 @@ export function AppShell({
           {PLANNING_MENU.map(renderNavButton)}
         </div>
 
-        <div className="mt-auto pt-6 space-y-1" style={{ borderTop: '1px solid var(--edge)' }}>
+        <div className="mt-auto pt-6 space-y-2" style={{ borderTop: '1px solid var(--edge)' }}>
+          <button
+            type="button"
+            onClick={() => setRoute('settings')}
+            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left hover:bg-white/5"
+          >
+            <div
+              className="w-8 h-8 rounded-full flex items-center justify-center text-white text-[12px] font-semibold overflow-hidden shrink-0"
+              style={{ background: 'var(--accent-solid)' }}
+            >
+              {data.profile.avatarUrl ? (
+                <img
+                  src={data.profile.avatarUrl}
+                  alt={data.profile.fullName}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                data.profile.fullName.charAt(0).toUpperCase()
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-[12.5px] font-medium truncate" style={{ color: 'var(--text)' }}>
+                {data.profile.fullName}
+              </div>
+              <div className="text-[11px] truncate" style={{ color: 'var(--muted)' }}>
+                {data.profile.accountLabel}
+              </div>
+            </div>
+          </button>
           {FOOTER_MENU.map(renderNavButton)}
         </div>
       </aside>
@@ -267,10 +298,18 @@ export function AppShell({
             type="button"
             onClick={() => setRoute('settings')}
             aria-label="Profile & settings"
-            className="w-9 h-9 min-h-0 rounded-full font-semibold text-[13px] text-white"
+            className="w-9 h-9 min-h-0 rounded-full font-semibold text-[13px] text-white overflow-hidden"
             style={{ background: 'var(--accent-solid)' }}
           >
-            {data.profile.fullName.charAt(0).toUpperCase()}
+            {data.profile.avatarUrl ? (
+              <img
+                src={data.profile.avatarUrl}
+                alt={data.profile.fullName}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              data.profile.fullName.charAt(0).toUpperCase()
+            )}
           </button>
         </div>
       </header>

@@ -1,9 +1,31 @@
 import { useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, Check, Pencil, Plus, Search, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, Pencil, Plus, Search, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
 import { useLedger } from '../store/LedgerContext';
 import { CategoryIcon } from '../components/ui/CategoryIcon';
 import { Modal } from '../components/ui/Modal';
-import type { CategoryType } from '../types/ledger';
+import type { Category, CategoryType } from '../types/ledger';
+
+const CATEGORY_ICONS = [
+  'tag',
+  'utensils',
+  'shopping-bag',
+  'car',
+  'lightbulb',
+  'film',
+  'shirt',
+  'book-open',
+  'dumbbell',
+  'gift',
+  'heart-pulse',
+  'armchair',
+  'plane',
+  'briefcase',
+  'coins',
+  'trending-up',
+  'rotate-ccw',
+];
+
+const CATEGORY_COLORS = ['#A791FF', '#5B9BFF', '#44D9AA', '#F4A261', '#FF7E91', '#EC4899'];
 
 export function CategoriesPage({
   addOpen,
@@ -19,6 +41,8 @@ export function CategoriesPage({
   const [search, setSearch] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
+  const [editingFull, setEditingFull] = useState<Category | null>(null);
+  const [editFullError, setEditFullError] = useState<string | null>(null);
 
   const [name, setName] = useState('');
   const [catType, setCatType] = useState<CategoryType>('expense');
@@ -199,6 +223,19 @@ export function CategoriesPage({
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      setEditingFull(cat);
+                      setEditFullError(null);
+                    }}
+                    aria-label={`Customize ${cat.name}`}
+                    title="Edit icon, color & type"
+                    className="w-8 h-8 min-h-0 rounded-lg opacity-60 hover:opacity-100"
+                    style={{ color: 'var(--muted)' }}
+                  >
+                    <SlidersHorizontal size={14} />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => deleteCategory(cat.id)}
                     aria-label={`Delete ${cat.name}`}
                     className="w-8 h-8 min-h-0 rounded-lg opacity-60 hover:opacity-100"
@@ -235,6 +272,125 @@ export function CategoriesPage({
           ))}
         </div>
       )}
+
+      <Modal
+        open={Boolean(editingFull)}
+        onClose={() => setEditingFull(null)}
+        title="Edit category"
+      >
+        {editingFull && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!editingFull.name.trim()) {
+                setEditFullError('Enter a category name.');
+                return;
+              }
+              updateCategory(editingFull.id, {
+                name: editingFull.name.trim(),
+                type: editingFull.type,
+                icon: editingFull.icon,
+                color: editingFull.color,
+              });
+              setEditingFull(null);
+            }}
+            className="space-y-4"
+          >
+            <div>
+              <label htmlFor="edit-cat-name" className="block text-[12px] mb-1.5" style={{ color: 'var(--muted)' }}>
+                Category name
+              </label>
+              <input
+                id="edit-cat-name"
+                type="text"
+                value={editingFull.name}
+                onChange={(e) => setEditingFull({ ...editingFull, name: e.target.value })}
+                className="ledger-field"
+              />
+            </div>
+            <div>
+              <div className="text-[12px] mb-1.5" style={{ color: 'var(--muted)' }}>
+                Type
+              </div>
+              <div
+                className="grid grid-cols-2 p-1 rounded-xl gap-1"
+                style={{ background: 'var(--field)', border: '1px solid var(--edge)' }}
+              >
+                {(['expense', 'income'] as CategoryType[]).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setEditingFull({ ...editingFull, type: t })}
+                    className="rounded-lg min-h-[36px] text-[13px] capitalize"
+                    style={{
+                      background: editingFull.type === t ? 'var(--accent-solid)' : 'transparent',
+                      color: editingFull.type === t ? '#FFFFFF' : 'var(--muted)',
+                    }}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <div className="text-[12px] mb-1.5" style={{ color: 'var(--muted)' }}>
+                Icon
+              </div>
+              <div className="grid grid-cols-6 gap-2">
+                {CATEGORY_ICONS.map((ic) => (
+                  <button
+                    key={ic}
+                    type="button"
+                    onClick={() => setEditingFull({ ...editingFull, icon: ic })}
+                    aria-label={`Select icon ${ic}`}
+                    className="flex items-center justify-center p-1.5 rounded-xl min-h-[40px]"
+                    style={{
+                      background: editingFull.icon === ic ? `${editingFull.color}22` : 'var(--field)',
+                      border: editingFull.icon === ic ? `1.5px solid ${editingFull.color}` : '1px solid var(--edge)',
+                    }}
+                  >
+                    <CategoryIcon icon={ic} color={editingFull.color} boxSize={26} size={14} />
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <div className="text-[12px] mb-1.5" style={{ color: 'var(--muted)' }}>
+                Accent color
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {CATEGORY_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => setEditingFull({ ...editingFull, color: c })}
+                    aria-label={`Select category color ${c}`}
+                    className="w-8 h-8 min-h-0 rounded-full"
+                    style={{
+                      backgroundColor: c,
+                      outline: editingFull.color === c ? '2px solid #FFFFFF' : 'none',
+                      outlineOffset: 2,
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+            {editFullError && (
+              <p role="alert" className="text-[13px]" style={{ color: 'var(--neg)' }}>
+                {editFullError}
+              </p>
+            )}
+            <div className="flex gap-3">
+              <button type="button" onClick={() => setEditingFull(null)} className="ledger-btn-secondary flex-1">
+                Cancel
+              </button>
+              <button type="submit" className="ledger-btn-primary flex-1">
+                Save category
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
 
       <Modal open={addOpen} onClose={onCloseAdd} title="Add category">
         <form onSubmit={handleAdd} className="space-y-4">

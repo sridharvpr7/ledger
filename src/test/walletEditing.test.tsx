@@ -281,7 +281,7 @@ describe('WalletsPage & App End-to-End Wallet Editing', () => {
       target: { value: 'Wallet Lock Test' },
     });
     fireEvent.click(screen.getByRole('button', { name: /save transaction/i }));
-    expect(screen.getByText('₹2,48,050')).toBeInTheDocument();
+    expect(screen.getByText('₹2,04,450')).toBeInTheDocument();
 
     // Navigate to Wallets page and edit HDFC Bank
     fireEvent.click(screen.getAllByRole('button', { name: 'Wallets' })[0]);
@@ -304,7 +304,7 @@ describe('WalletsPage & App End-to-End Wallet Editing', () => {
 
     expect(screen.getByText('HDFC Salary Vault')).toBeInTheDocument();
     expect(screen.queryByText('HDFC Bank')).not.toBeInTheDocument();
-    expect(screen.getByText('₹2,48,050')).toBeInTheDocument();
+    expect(screen.getByText('₹2,04,450')).toBeInTheDocument();
 
     // Verify historical transaction reflects renamed wallet (same walletId retained)
     fireEvent.click(screen.getAllByRole('button', { name: 'Transactions' })[0]);
@@ -356,7 +356,7 @@ describe('Telegram & Cloud Synchronization After Wallet Edit', () => {
   it('scopes wallet update strictly by id and user_id and preserves offline wallet updates', () => {
     expect(ledgerCtxSrc).toContain(".eq('id', existing.id)");
     expect(ledgerCtxSrc).toContain(".eq('user_id', userId)");
-    expect(ledgerCtxSrc).toContain('.select(\'id, name, type, currency, balance, color, icon, sort_order\')');
+    expect(ledgerCtxSrc).toContain(".select('*')");
     expect(ledgerCtxSrc).toContain('.maybeSingle()');
 
     const remote = createBlankUserData({ id: 'u1' });

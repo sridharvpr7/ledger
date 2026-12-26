@@ -1,10 +1,17 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Camera } from 'lucide-react';
 import { useLedger } from '../../store/LedgerContext';
 import type { Transaction, TransactionType } from '../../types/ledger';
 import { Modal } from '../ui/Modal';
 import { CategoryPicker } from '../ui/CategoryPicker';
-import { ReceiptScannerPanel } from './ReceiptScannerPanel';
+import { NegativeBalanceConfirmModal } from './NegativeBalanceConfirmModal';
+import {
+  computeTransactionWalletDeltas,
+  evaluateNegativeBalanceImpact,
+  type NegativeBalanceImpactItem,
+} from '../../lib/balancePolicy';
+const ReceiptScannerPanel = lazy(() => import('./ReceiptScannerPanel')
+  .then(m => ({ default: m.ReceiptScannerPanel })));
 
 export function AddTransactionModal({
   open,
@@ -33,6 +40,10 @@ export function AddTransactionModal({
   const [receiptName, setReceiptName] = useState('');
   const [scanMode, setScanMode] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [negConfirm, setNegConfirm] = useState<{
+    items: NegativeBalanceImpactItem[];
+    payload: Omit<Transaction, 'id'>;
+  } | null>(null);
 
   const getLocalDateStr = (d: Date) => {
     const y = d.getFullYear();
@@ -48,6 +59,7 @@ export function AddTransactionModal({
     if (!open) return;
     setError(null);
     setScanMode(false);
+    setNegConfirm(null);
     if (editing) {
       setType(editing.type);
       setAmount(String(editing.amount));
@@ -83,6 +95,15 @@ export function AddTransactionModal({
     (c) => c.type === (type === 'income' ? 'income' : 'expense'),
   );
 
+  const commitTransaction = (payload: Omit<Transaction, 'id'>, allowNegative = false) => {
+    if (editing) {
+      updateTransaction({ ...payload, id: editing.id }, { allowNegative });
+    } else {
+      addTransaction(payload, { allowNegative });
+    }
+    onClose();
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const numericAmount = Number(amount);
@@ -116,12 +137,16 @@ export function AddTransactionModal({
       receiptName: receiptName || undefined,
     };
 
-    if (editing) {
-      updateTransaction({ ...payload, id: editing.id });
-    } else {
-      addTransaction(payload);
+    const impact = evaluateNegativeBalanceImpact(
+      data.wallets,
+      computeTransactionWalletDeltas(payload, editing),
+    );
+    if (impact.requiresConfirmation) {
+      setNegConfirm({ items: impact.affectedWallets, payload });
+      return;
     }
-    onClose();
+
+    commitTransaction(payload);
   };
 
   return (
@@ -140,7 +165,9 @@ export function AddTransactionModal({
       )}
 
       {scanMode && !editing ? (
-        <ReceiptScannerPanel onSaved={onClose} onCancel={() => setScanMode(false)} />
+        <Suspense fallback={<div role="status">Loading receipt scanner…</div>}>
+          <ReceiptScannerPanel onSaved={onClose} onCancel={() => setScanMode(false)} />
+        </Suspense>
       ) : (
       <form onSubmit={handleSubmit} className="space-y-4">
         {/* Segmented Type Tabs */}
@@ -326,6 +353,19 @@ export function AddTransactionModal({
         </button>
       </form>
       )}
+      <NegativeBalanceConfirmModal
+        open={Boolean(negConfirm)}
+        items={negConfirm?.items ?? []}
+        masked={data.profile.maskAmounts}
+        actionLabel={editing ? 'transaction edit' : 'transaction'}
+        onCancel={() => setNegConfirm(null)}
+        onConfirm={() => {
+          if (!negConfirm) return;
+          const pendingPayload = negConfirm.payload;
+          setNegConfirm(null);
+          commitTransaction(pendingPayload, true);
+        }}
+      />
     </Modal>
   );
 }

@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { lazy, Suspense, useCallback, useState } from 'react';
 import { Lock } from 'lucide-react';
 import { LedgerProvider, useLedger } from './store/LedgerContext';
 import { AuthFlow } from './components/auth/AuthFlow';
@@ -8,28 +8,31 @@ import { AddTransactionModal } from './components/modals/AddTransactionModal';
 import { NotificationsModal } from './components/modals/NotificationsModal';
 import { OverviewPage } from './pages/OverviewPage';
 import { TransactionsPage } from './pages/TransactionsPage';
-import { CalendarPage } from './pages/CalendarPage';
-import { StatisticsPage } from './pages/StatisticsPage';
 import { WalletsPage } from './pages/WalletsPage';
-import { BudgetsPage } from './pages/BudgetsPage';
-import { GoalsPage } from './pages/GoalsPage';
-import { NetWorthPage } from './pages/NetWorthPage';
-import { InvestmentsPage } from './pages/InvestmentsPage';
-import { SubscriptionsPage } from './pages/SubscriptionsPage';
-import { BillsPage } from './pages/BillsPage';
-import { RemindersPage } from './pages/RemindersPage';
-import { LoansPage } from './pages/LoansPage';
-import { CategoriesPage } from './pages/CategoriesPage';
-import { AIInsightsPage } from './pages/AIInsightsPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { DesignSystemPage } from './pages/DesignSystemPage';
-import { MorePage } from './pages/MorePage';
 import type { Transaction, TransactionType } from './types/ledger';
 
+const CalendarPage = lazy(() => import('./pages/CalendarPage').then(m => ({ default: m.CalendarPage })));
+const StatisticsPage = lazy(() => import('./pages/StatisticsPage').then(m => ({ default: m.StatisticsPage })));
+const BudgetsPage = lazy(() => import('./pages/BudgetsPage').then(m => ({ default: m.BudgetsPage })));
+const GoalsPage = lazy(() => import('./pages/GoalsPage').then(m => ({ default: m.GoalsPage })));
+const SavingChallengesPage = lazy(() => import('./pages/SavingChallengesPage').then(m => ({ default: m.SavingChallengesPage })));
+const NetWorthPage = lazy(() => import('./pages/NetWorthPage').then(m => ({ default: m.NetWorthPage })));
+const SubscriptionsPage = lazy(() => import('./pages/SubscriptionsPage').then(m => ({ default: m.SubscriptionsPage })));
+const BillsPage = lazy(() => import('./pages/BillsPage').then(m => ({ default: m.BillsPage })));
+const RemindersPage = lazy(() => import('./pages/RemindersPage').then(m => ({ default: m.RemindersPage })));
+const LoansPage = lazy(() => import('./pages/LoansPage').then(m => ({ default: m.LoansPage })));
+const CategoriesPage = lazy(() => import('./pages/CategoriesPage').then(m => ({ default: m.CategoriesPage })));
+const MorePage = lazy(() => import('./pages/MorePage').then(m => ({ default: m.MorePage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then(m => ({ default: m.SettingsPage })));
+const InvestmentsPage = lazy(() => import('./pages/InvestmentsPage').then(m => ({ default: m.InvestmentsPage })));
+const AIInsightsPage = lazy(() => import('./pages/AIInsightsPage').then(m => ({ default: m.AIInsightsPage })));
+const DesignSystemPage = lazy(() => import('./pages/DesignSystemPage').then(m => ({ default: m.DesignSystemPage })));
+
 function LockOverlay() {
-  const { unlockWithPin, unlockWithBiometrics, data } = useLedger();
+  const { unlockWithPin } = useLedger();
   const [pin, setPin] = useState('');
   const [err, setErr] = useState(false);
+  const [checking, setChecking] = useState(false);
 
   return (
     <div
@@ -49,9 +52,13 @@ function LockOverlay() {
         </p>
 
         <form
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
-            if (!unlockWithPin(pin)) setErr(true);
+            if (checking) return;
+            setChecking(true);
+            const unlocked = await unlockWithPin(pin);
+            setChecking(false);
+            if (!unlocked) setErr(true);
           }}
           className="space-y-3"
         >
@@ -71,20 +78,11 @@ function LockOverlay() {
               Incorrect PIN
             </p>
           )}
-          <button type="submit" className="ledger-btn-primary w-full">
-            Unlock
+          <button type="submit" disabled={checking} className="ledger-btn-primary w-full">
+            {checking ? 'Checking…' : 'Unlock'}
           </button>
         </form>
 
-        {data.profile.biometricEnabled && (
-          <button
-            type="button"
-            onClick={unlockWithBiometrics}
-            className="ledger-btn-secondary w-full"
-          >
-            Unlock with biometrics / passkey
-          </button>
-        )}
       </div>
     </div>
   );
@@ -164,6 +162,7 @@ function LedgerWorkspace({ skipSplash = false }: { skipSplash?: boolean }) {
       case 'categories':
         return { label: 'Add category', onClick: () => setAddCategoryOpen(true) };
       case 'insights':
+      case 'saving-challenges':
       case 'settings':
       case 'design-system':
       case 'more':
@@ -179,6 +178,7 @@ function LedgerWorkspace({ skipSplash = false }: { skipSplash?: boolean }) {
       onOpenAddTransaction={() => openQuickTx('expense')}
       primaryAction={getPrimaryAction()}
     >
+      <Suspense fallback={<div role="status">Loading page…</div>}>
       {route === 'overview' && (
         <OverviewPage
           onQuickTransaction={openQuickTx}
@@ -219,6 +219,7 @@ function LedgerWorkspace({ skipSplash = false }: { skipSplash?: boolean }) {
           onCloseAdd={() => setAddGoalOpen(false)}
         />
       )}
+      {route === 'saving-challenges' && <SavingChallengesPage />}
       {route === 'net-worth' && (
         <NetWorthPage
           addOpen={addAssetOpen}
@@ -272,6 +273,7 @@ function LedgerWorkspace({ skipSplash = false }: { skipSplash?: boolean }) {
       {route === 'settings' && <SettingsPage />}
       {route === 'design-system' && <DesignSystemPage />}
       {route === 'more' && <MorePage />}
+      </Suspense>
 
       <AddTransactionModal
         open={txModalOpen}

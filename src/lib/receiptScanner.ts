@@ -192,6 +192,7 @@ export async function confirmReceiptWithBackend(params: {
     categoryId?: string;
     walletId: string;
     memo?: string;
+    allowNegative?: boolean;
   };
 }): Promise<{ transactionId?: string; error?: string }> {
   if (!supabase) return { error: 'Supabase not configured' };

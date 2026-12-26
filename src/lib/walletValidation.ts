@@ -60,6 +60,9 @@ export interface WalletValidationResult {
   icon: string;
   color: string;
   balance?: number;
+  creditLimit?: number;
+  statementDay?: number;
+  dueDay?: number;
 }
 
 export interface WalletValidationError {
@@ -74,6 +77,9 @@ export function validateWalletInput(params: {
   icon: string;
   color: string;
   balanceInput?: string | number;
+  creditLimitInput?: string | number;
+  statementDayInput?: string | number;
+  dueDayInput?: string | number;
   allowBalanceEdit?: boolean;
   existingWallets: ReadonlyArray<Pick<Wallet, 'id' | 'name'>>;
 }): WalletValidationResult | WalletValidationError {
@@ -101,6 +107,34 @@ export function validateWalletInput(params: {
   const icon = params.icon.trim() || 'wallet';
   const color = params.color.trim() || '#6447DC';
 
+  let creditLimit: number | undefined;
+  let statementDay: number | undefined;
+  let dueDay: number | undefined;
+
+  if (params.type === 'credit_card') {
+    if (params.creditLimitInput !== undefined && String(params.creditLimitInput).trim() !== '') {
+      const parsedLimit = Number(params.creditLimitInput);
+      if (!Number.isFinite(parsedLimit) || parsedLimit < 0 || parsedLimit > 999999999999.99) {
+        return { ok: false, error: 'Enter a valid credit limit (0 or greater).' };
+      }
+      creditLimit = Math.round(parsedLimit * 100) / 100;
+    }
+    if (params.statementDayInput !== undefined && String(params.statementDayInput).trim() !== '') {
+      const sDay = Number(params.statementDayInput);
+      if (!Number.isInteger(sDay) || sDay < 1 || sDay > 28) {
+        return { ok: false, error: 'Statement day must be between 1 and 28.' };
+      }
+      statementDay = sDay;
+    }
+    if (params.dueDayInput !== undefined && String(params.dueDayInput).trim() !== '') {
+      const dDay = Number(params.dueDayInput);
+      if (!Number.isInteger(dDay) || dDay < 1 || dDay > 28) {
+        return { ok: false, error: 'Payment due day must be between 1 and 28.' };
+      }
+      dueDay = dDay;
+    }
+  }
+
   if (params.allowBalanceEdit) {
     const raw =
       typeof params.balanceInput === 'number'
@@ -120,6 +154,9 @@ export function validateWalletInput(params: {
       icon,
       color,
       balance: rounded,
+      ...(creditLimit !== undefined ? { creditLimit } : {}),
+      ...(statementDay !== undefined ? { statementDay } : {}),
+      ...(dueDay !== undefined ? { dueDay } : {}),
     };
   }
 
@@ -129,11 +166,14 @@ export function validateWalletInput(params: {
     type: params.type,
     icon,
     color,
+    ...(creditLimit !== undefined ? { creditLimit } : {}),
+    ...(statementDay !== undefined ? { statementDay } : {}),
+    ...(dueDay !== undefined ? { dueDay } : {}),
   };
 }
 
 export function buildWalletUpdatePayload(
-  updated: Pick<Wallet, 'name' | 'type' | 'color' | 'icon' | 'balance'>,
+  updated: Pick<Wallet, 'name' | 'type' | 'color' | 'icon' | 'balance' | 'creditLimit' | 'statementDay' | 'dueDay'>,
   hasTransactions: boolean,
 ): {
   name: string;
@@ -141,6 +181,9 @@ export function buildWalletUpdatePayload(
   color: string;
   icon: string;
   balance?: number;
+  credit_limit?: number | null;
+  statement_day?: number | null;
+  due_day?: number | null;
 } {
   return {
     name: normalizeWalletName(updated.name),
@@ -148,5 +191,12 @@ export function buildWalletUpdatePayload(
     color: updated.color,
     icon: updated.icon,
     ...(hasTransactions ? {} : { balance: updated.balance }),
+    ...(updated.type === 'credit_card'
+      ? {
+          ...(updated.creditLimit !== undefined ? { credit_limit: updated.creditLimit } : {}),
+          ...(updated.statementDay !== undefined ? { statement_day: updated.statementDay } : {}),
+          ...(updated.dueDay !== undefined ? { due_day: updated.dueDay } : {}),
+        }
+      : {}),
   };
 }

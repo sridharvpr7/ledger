@@ -92,6 +92,23 @@ function formatTelegramTxSummary(params: {
   ].join('\n');
 }
 
+function getTelegramNegativeBalanceWarning(params: {
+  txType: 'income' | 'expense';
+  walletType?: string | null;
+  walletBalance?: number | string | null;
+  amount: number;
+  currency: string;
+}): string | null {
+  if (params.txType !== 'expense' || params.walletType === 'credit_card') return null;
+  const current = Number(params.walletBalance);
+  if (!Number.isFinite(current)) return null;
+  const next = Math.round((current - params.amount) * 100) / 100;
+  if (next < 0 && next < current) {
+    return `\n\n⚠️ <b>Negative balance warning</b>\nBalance: ${formatCurrency(current, params.currency)} → <b>${formatCurrency(next, params.currency)}</b>`;
+  }
+  return null;
+}
+
 function receiptKeyboard(pendingId: string) {
   return {
     inline_keyboard: [
@@ -170,7 +187,8 @@ Deno.serve(async (req) => {
 
       const [action, targetId, extra] = dataStr.split(':');
 
-      if (action === 'rcpt_confirm' && targetId) {
+      if ((action === 'rcpt_confirm' || action === 'rcpt_overdraft') && targetId) {
+        const isOverdraftConfirm = action === 'rcpt_overdraft';
         const { data: pending } = await supabase
           .from('telegram_pending_receipts')
           .select('*')
@@ -266,6 +284,7 @@ Deno.serve(async (req) => {
             p_amount: amount,
             p_date: dateStr,
             p_memo: memo,
+            p_allow_negative: isOverdraftConfirm,
           },
         );
 
@@ -273,6 +292,35 @@ Deno.serve(async (req) => {
           console.error('Atomic Telegram receipt confirmation failed:', confirmErr);
 
           const message = confirmErr?.message?.toLowerCase() ?? '';
+
+          if (message.includes('negative balance') && !isOverdraftConfirm) {
+            const { data: primaryWallet } = await supabase
+              .from('wallets')
+              .select('id, name, type, balance')
+              .eq('user_id', linked.userId)
+              .order('sort_order')
+              .order('created_at')
+              .limit(1)
+              .maybeSingle();
+            const currency = (profile?.currency as string) ?? 'INR';
+            const currentBal = Number(primaryWallet?.balance ?? 0);
+            const nextBal = Math.round((currentBal - amount) * 100) / 100;
+            await answerCallbackQuery(botToken, cq.id, 'Negative balance confirmation required.');
+            await sendTelegramMessage(
+              botToken,
+              chatId,
+              `⚠️ <b>Negative balance warning</b>\nWallet <b>${escapeTelegramHtml(String(primaryWallet?.name ?? 'Primary wallet'))}</b> will drop from ${formatCurrency(currentBal, currency)} to <b>${formatCurrency(nextBal, currency)}</b>.\n\nDo you want to continue saving <b>${escapeTelegramHtml(merchant)}</b> (${formatCurrency(amount, currency)})?`,
+              {
+                inline_keyboard: [
+                  [
+                    { text: '⚠️ Confirm Overdraft', callback_data: `rcpt_overdraft:${pending.id}` },
+                    { text: '❌ Cancel', callback_data: `rcpt_cancel:${pending.id}` },
+                  ],
+                ],
+              },
+            );
+            return new Response('OK', { status: 200 });
+          }
 
           if (message.includes('expired')) {
             await answerCallbackQuery(botToken, cq.id, 'Confirmation expired.');
@@ -459,10 +507,71 @@ Deno.serve(async (req) => {
               confirmError,
             );
 
+            const errMsg = confirmError?.message?.toLowerCase() ?? '';
+            if (errMsg.includes('negative balance')) {
+              const { data: profileRow } = await supabase
+                .from('profiles')
+                .select('currency')
+                .eq('id', linked.userId)
+                .maybeSingle();
+              const txCurrency = (profileRow?.currency as string) ?? 'INR';
+              const txType = parseTransactionType(p.type) ?? 'expense';
+              const amountNum = Number(p.amount ?? 0);
+              const desc = String(p.description ?? 'Expense');
+              const walletId = typeof p.walletId === 'string' ? p.walletId : null;
+              const { data: liveWallet } = walletId
+                ? await supabase
+                    .from('wallets')
+                    .select('id, name, type, balance')
+                    .eq('id', walletId)
+                    .eq('user_id', linked.userId)
+                    .maybeSingle()
+                : { data: null };
+              const negWarning = getTelegramNegativeBalanceWarning({
+                txType,
+                walletType: (liveWallet?.type as string | null) ?? null,
+                walletBalance: (liveWallet?.balance as number | string | null) ?? null,
+                amount: amountNum,
+                currency: txCurrency,
+              });
+              await supabase
+                .from('telegram_pending_actions')
+                .update({
+                  payload: { ...p, allowNegative: true },
+                  expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+                })
+                .eq('id', act.id)
+                .eq('user_id', linked.userId)
+                .eq('telegram_user_id', tgUserId);
+
+              await answerCallbackQuery(botToken, cq.id, 'Negative balance confirmation required.');
+              await sendTelegramMessage(
+                botToken,
+                chatId,
+                `Please confirm overdraft:\n\n${formatTelegramTxSummary({
+                  txType,
+                  description: desc,
+                  categoryName: typeof p.categoryName === 'string' ? p.categoryName : null,
+                  walletName: String(liveWallet?.name ?? p.walletName ?? 'Wallet'),
+                  amount: amountNum,
+                  currency: txCurrency,
+                })}${negWarning ?? '\n\n⚠️ <b>This transaction will create or increase a negative wallet balance.</b>'}`,
+                {
+                  inline_keyboard: [
+                    [
+                      { text: 'Confirm', callback_data: `act_confirm:${act.id}` },
+                      { text: 'Cancel', callback_data: `act_cancel:${act.id}` },
+                    ],
+                  ],
+                },
+              );
+              return new Response('OK', { status: 200 });
+            }
+
             await answerCallbackQuery(
               botToken,
               cq.id,
-              confirmError?.message?.toLowerCase().includes('expired')
+              errMsg.includes('expired')
                 ? 'Confirmation expired.'
                 : 'Could not save. Please try again.',
             );
@@ -1123,7 +1232,7 @@ Deno.serve(async (req) => {
         }
         const { data: wallet, error: walletError } = await supabase
           .from('wallets')
-          .select('id, name')
+          .select('id, name, type, balance')
           .eq('id', decodedWalletId)
           .eq('user_id', linked.userId)
           .maybeSingle();
@@ -1220,6 +1329,14 @@ Deno.serve(async (req) => {
         const inlineAmount = typeof p.amount === 'number' && Number.isFinite(p.amount) && p.amount > 0 ? p.amount : null;
 
         if (inlineAmount !== null) {
+          const negWarning = getTelegramNegativeBalanceWarning({
+            txType,
+            walletType: wallet.type as string | null,
+            walletBalance: wallet.balance as number | string | null,
+            amount: inlineAmount,
+            currency,
+          });
+
           const { data: updatedAction, error: updateError } = await supabase
             .from('telegram_pending_actions')
             .update({
@@ -1232,6 +1349,7 @@ Deno.serve(async (req) => {
                 categoryName: typeof p.categoryName === 'string' ? p.categoryName : (categoryId ? description : null),
                 walletId: wallet.id,
                 walletName: wallet.name,
+                allowNegative: Boolean(negWarning),
               },
               expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
             })
@@ -1256,7 +1374,7 @@ Deno.serve(async (req) => {
             .maybeSingle();
           const confirmEnabled = prefRow?.transaction_confirmation_enabled ?? true;
 
-          if (!confirmEnabled) {
+          if (!confirmEnabled && !negWarning) {
             const { data: instantRes, error: instantErr } = await supabase.rpc(
               'save_telegram_transaction_instant',
               {
@@ -1299,7 +1417,7 @@ Deno.serve(async (req) => {
               walletName: String(wallet.name),
               amount: inlineAmount,
               currency,
-            })}`,
+            })}${negWarning ?? ''}`,
             {
               inline_keyboard: [
                 [
@@ -1853,7 +1971,7 @@ Deno.serve(async (req) => {
           const { data: walletCheck } = walletId
             ? await supabase
                 .from('wallets')
-                .select('id, name')
+                .select('id, name, type, balance')
                 .eq('id', walletId)
                 .eq('user_id', linked.userId)
                 .maybeSingle()
@@ -1909,6 +2027,14 @@ Deno.serve(async (req) => {
             return new Response('OK', { status: 200 });
           }
 
+          const negWarning = getTelegramNegativeBalanceWarning({
+            txType,
+            walletType: walletCheck.type as string | null,
+            walletBalance: walletCheck.balance as number | string | null,
+            amount: parsedAmt.amount,
+            currency,
+          });
+
           const { data: updatedConfirmAction, error: confirmUpdateErr } = await supabase
             .from('telegram_pending_actions')
             .update({
@@ -1921,6 +2047,7 @@ Deno.serve(async (req) => {
                 categoryName: typeof p.categoryName === 'string' ? p.categoryName : (categoryId ? description : null),
                 walletId: walletCheck.id,
                 walletName: walletCheck.name,
+                allowNegative: Boolean(negWarning),
               },
               expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
             })
@@ -1945,7 +2072,7 @@ Deno.serve(async (req) => {
             .maybeSingle();
           const confirmEnabled = prefRow?.transaction_confirmation_enabled ?? true;
 
-          if (!confirmEnabled) {
+          if (!confirmEnabled && !negWarning) {
             const { data: instantRes, error: instantErr } = await supabase.rpc(
               'save_telegram_transaction_instant',
               {
@@ -1985,7 +2112,7 @@ Deno.serve(async (req) => {
               walletName: String(walletCheck.name),
               amount: parsedAmt.amount,
               currency,
-            })}`,
+            })}${negWarning ?? ''}`,
             {
               inline_keyboard: [
                 [
@@ -2111,7 +2238,7 @@ Deno.serve(async (req) => {
           .order('name'),
         supabase
           .from('wallets')
-          .select('id, name')
+          .select('id, name, type, balance')
           .eq('user_id', linked.userId)
           .order('sort_order')
           .order('name'),
@@ -2167,6 +2294,14 @@ Deno.serve(async (req) => {
       }
 
       if (parsedCmd.mode === 'direct_confirm') {
+        const matchedWallet = (userWallets ?? []).find((w) => w.id === parsedCmd.wallet.id);
+        const negWarning = getTelegramNegativeBalanceWarning({
+          txType,
+          walletType: (matchedWallet?.type as string | null) ?? null,
+          walletBalance: (matchedWallet?.balance as number | string | null) ?? null,
+          amount: parsedCmd.amount,
+          currency,
+        });
         const { data: act, error: actionError } = await supabase
           .from('telegram_pending_actions')
           .insert({
@@ -2182,6 +2317,7 @@ Deno.serve(async (req) => {
               categoryName: parsedCmd.category.name,
               walletId: parsedCmd.wallet.id,
               walletName: parsedCmd.wallet.name,
+              allowNegative: Boolean(negWarning),
             },
             expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
           })
@@ -2201,7 +2337,7 @@ Deno.serve(async (req) => {
               walletName: parsedCmd.wallet.name,
               amount: parsedCmd.amount,
               currency,
-            })}`,
+            })}${negWarning ?? ''}`,
             {
               inline_keyboard: [
                 [

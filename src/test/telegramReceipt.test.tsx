@@ -107,7 +107,7 @@ describe('EXPENSA — Cross-Platform Receipt Scanner & Telegram Assistant', () =
     expect(res.error).toMatch(/unavailable/i);
   });
 
-  it('opens Scan Receipt mode inside Add Transaction modal', () => {
+  it('opens Scan Receipt mode inside Add Transaction modal', async () => {
     render(<App skipSplash />);
     fireEvent.click(screen.getByRole('button', { name: /explore demo/i }));
     fireEvent.click(screen.getByRole('button', { name: /add expense/i }));
@@ -116,7 +116,7 @@ describe('EXPENSA — Cross-Platform Receipt Scanner & Telegram Assistant', () =
     expect(scanBtn).toBeInTheDocument();
     fireEvent.click(scanBtn);
 
-    expect(screen.getByText(/scan or upload receipt/i)).toBeInTheDocument();
+    expect(await screen.findByText(/scan or upload receipt/i, {}, { timeout: 10000 })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /camera capture/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /upload \/ gallery/i })).toBeInTheDocument();
   });
@@ -126,7 +126,7 @@ describe('EXPENSA — Cross-Platform Receipt Scanner & Telegram Assistant', () =
     fireEvent.click(screen.getByRole('button', { name: /explore demo/i }));
     fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0]);
 
-    expect(screen.getByText('Telegram Assistant')).toBeInTheDocument();
+    expect(await screen.findByText('Telegram Assistant', {}, { timeout: 10000 })).toBeInTheDocument();
     expect(screen.getByText('Not connected')).toBeInTheDocument();
     expect(screen.getByText('Receipt AI analysis')).toBeInTheDocument();
     expect(screen.getByText('Daily reports')).toBeInTheDocument();

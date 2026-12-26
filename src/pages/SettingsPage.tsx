@@ -1,25 +1,38 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Bell,
+  Camera,
   ChevronRight,
   Copy,
   Download,
   ExternalLink,
+  Loader2,
   LogOut,
   RotateCcw,
   Send,
   Shield,
   Smartphone,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useLedger } from '../store/LedgerContext';
 import { downloadTextFile, exportLedgerJSON, exportTransactionsCSV } from '../lib/backup';
 import { getPushCapabilityStatus } from '../lib/pushNotifications';
 import { COMMON_TIMEZONES } from '../lib/reminders';
 import { formatDateShort } from '../lib/format';
+import {
+  deleteUserMedia,
+  fileToDataUrl,
+  uploadUserMedia,
+  validateMediaFile,
+} from '../lib/mediaStorage';
 import { SecurityModal } from '../components/modals/SecurityModal';
+import { SyncRecoveryPanel } from '../components/settings/SyncRecoveryPanel';
 import { getConfiguredMarketDataMode, getMarketDataProvider } from '../features/investments/services/marketProvider';
 import type { AppRoute, CurrencyCode, Profile, ThemeMode } from '../types/ledger';
+import { Modal } from '../components/ui/Modal';
+import { supabase } from '../lib/supabase';
+import { clearUserLocalData } from '../lib/syncEngine';
 
 export function SettingsPage() {
   const {
@@ -48,6 +61,14 @@ export function SettingsPage() {
   const marketMode = getConfiguredMarketDataMode();
   const marketProvider = getMarketDataProvider();
   const [securityOpen, setSecurityOpen] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const [avatarPreview, setAvatarPreview] = useState<{ file: File; previewUrl: string } | null>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
+  const [deleteAccountText, setDeleteAccountText] = useState('');
+  const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
   const [tgBusy, setTgBusy] = useState(false);
   const [tgError, setTgError] = useState<string | null>(null);
   const [tgLinkInfo, setTgLinkInfo] = useState<{
@@ -101,6 +122,79 @@ export function SettingsPage() {
     if (res.error) setTgError(res.error);
   };
 
+  const handleSelectAvatar = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const err = validateMediaFile(file);
+    if (err) {
+      setAvatarError(err);
+      return;
+    }
+    try {
+      const previewUrl = await fileToDataUrl(file);
+      setAvatarError(null);
+      setAvatarPreview({ file, previewUrl });
+    } catch {
+      setAvatarError('Could not read the selected image.');
+    }
+  };
+
+  const handleSaveAvatar = async () => {
+    if (!avatarPreview || avatarBusy) return;
+    setAvatarBusy(true);
+    setAvatarError(null);
+    const oldUrl = data.profile.avatarUrl;
+    const res = await uploadUserMedia({
+      userId: data.profile.id,
+      folder: 'avatars',
+      entityId: data.profile.id,
+      file: avatarPreview.file,
+    });
+    setAvatarBusy(false);
+    if (res.error || !res.url) {
+      setAvatarError(res.error || 'Could not upload profile picture.');
+      return;
+    }
+    updateProfile({ avatarUrl: res.url });
+    if (oldUrl && oldUrl !== res.url) void deleteUserMedia(oldUrl);
+    setAvatarPreview(null);
+    showToast('Profile picture updated', 'success');
+  };
+
+  const handleRemoveAvatar = async () => {
+    if (avatarBusy) return;
+    const oldUrl = data.profile.avatarUrl;
+    setAvatarPreview(null);
+    setAvatarError(null);
+    updateProfile({ avatarUrl: null });
+    if (oldUrl) void deleteUserMedia(oldUrl);
+    showToast('Profile picture removed', 'info');
+  };
+
+  const handleDeleteAccount = async () => {
+    if (deleteAccountBusy || deleteAccountText !== 'DELETE' || sessionMode !== 'supabase' || !supabase) return;
+    setDeleteAccountBusy(true);
+    setDeleteAccountError(null);
+    const { data: result, error } = await supabase.functions.invoke('delete-account', { body: {} });
+    if (error || result?.deleted !== true) {
+      setDeleteAccountError(error?.message ?? result?.error ?? 'Account deletion could not be confirmed.');
+      setDeleteAccountBusy(false);
+      return;
+    }
+
+    let localCleanupFailed = false;
+    try {
+      clearUserLocalData(data.profile.id);
+    } catch {
+      localCleanupFailed = true;
+    }
+    setDeleteAccountOpen(false);
+    setDeleteAccountBusy(false);
+    await signOut();
+    if (localCleanupFailed) showToast('Account deleted. Clear this browser’s site data to remove its remaining local cache.', 'error');
+  };
+
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -113,20 +207,37 @@ export function SettingsPage() {
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
       {/* Left Column */}
       <div className="lg:col-span-6 space-y-5">
+        <SyncRecoveryPanel />
         <section className="ledger-card p-5 space-y-4">
+          <input
+            ref={avatarInputRef}
+            type="file"
+            accept="image/jpeg,image/jpg,image/png,image/webp"
+            className="hidden"
+            aria-label="Upload profile picture"
+            onChange={(e) => void handleSelectAvatar(e)}
+          />
           <div className="flex items-center gap-3.5 pb-3 border-b" style={{ borderColor: 'var(--edge)' }}>
             <div
-              className="w-11 h-11 rounded-full flex items-center justify-center text-white font-semibold"
+              className="w-14 h-14 rounded-full flex items-center justify-center text-white font-semibold overflow-hidden shrink-0"
               style={{ background: 'var(--accent-solid)' }}
             >
-              {data.profile.fullName.charAt(0).toUpperCase()}
+              {avatarPreview?.previewUrl || data.profile.avatarUrl ? (
+                <img
+                  src={avatarPreview?.previewUrl ?? data.profile.avatarUrl ?? undefined}
+                  alt={data.profile.fullName}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                data.profile.fullName.charAt(0).toUpperCase()
+              )}
             </div>
             <div className="min-w-0 flex-1">
               <div className="text-[15px] font-semibold truncate">{data.profile.fullName}</div>
               <div className="text-[12.5px] truncate" style={{ color: 'var(--muted)' }}>
                 {data.profile.accountLabel} · {data.profile.email}
               </div>
-              <div className="mt-1.5 flex items-center gap-2 flex-wrap">
+              <div className="mt-2 flex items-center gap-2 flex-wrap">
                 <span
                   className="text-[11px] px-2 py-0.5 rounded-full font-medium"
                   style={{
@@ -146,7 +257,53 @@ export function SettingsPage() {
                       ? 'Email account (cloud sync)'
                       : 'Local / Demo workspace'}
                 </span>
+                <button
+                  type="button"
+                  disabled={avatarBusy}
+                  onClick={() => avatarInputRef.current?.click()}
+                  className="ledger-btn-secondary min-h-[30px] text-[11.5px] px-2.5 gap-1"
+                >
+                  <Camera size={12} />
+                  <span>{data.profile.avatarUrl ? 'Change photo' : 'Upload photo'}</span>
+                </button>
+                {data.profile.avatarUrl && !avatarPreview && (
+                  <button
+                    type="button"
+                    disabled={avatarBusy}
+                    onClick={() => void handleRemoveAvatar()}
+                    className="ledger-btn-secondary min-h-[30px] text-[11.5px] px-2.5 gap-1"
+                    style={{ color: 'var(--neg)' }}
+                  >
+                    <X size={12} /> Remove
+                  </button>
+                )}
               </div>
+              {avatarPreview && (
+                <div className="mt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={avatarBusy}
+                    onClick={() => void handleSaveAvatar()}
+                    className="ledger-btn-primary min-h-[30px] text-[12px] px-3 gap-1.5"
+                  >
+                    {avatarBusy && <Loader2 size={12} className="animate-spin" />}
+                    <span>{avatarBusy ? 'Saving...' : 'Save photo'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={avatarBusy}
+                    onClick={() => setAvatarPreview(null)}
+                    className="ledger-btn-secondary min-h-[30px] text-[12px] px-3"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+              {avatarError && (
+                <p role="alert" className="text-[12px] mt-1.5" style={{ color: 'var(--neg)' }}>
+                  {avatarError}
+                </p>
+              )}
             </div>
           </div>
 
@@ -737,6 +894,22 @@ export function SettingsPage() {
             </span>
           </button>
 
+          {sessionMode === 'supabase' && (
+            <button
+              type="button"
+              onClick={() => {
+                setDeleteAccountText('');
+                setDeleteAccountError(null);
+                setDeleteAccountOpen(true);
+              }}
+              className="w-full justify-between py-2 text-[14px]"
+              style={{ color: 'var(--neg)' }}
+            >
+              <span className="inline-flex items-center gap-2"><Trash2 size={15} /> Delete account and cloud data</span>
+              <ChevronRight size={16} />
+            </button>
+          )}
+
           <div className="pt-2 border-t text-[12px]" style={{ borderColor: 'var(--edge)', color: 'var(--muted)' }}>
             LEDGER v1.0.0 · Personal Finance Management
           </div>
@@ -744,6 +917,42 @@ export function SettingsPage() {
       </div>
 
       <SecurityModal open={securityOpen} onClose={() => setSecurityOpen(false)} />
+      <Modal
+        open={deleteAccountOpen}
+        onClose={() => { if (!deleteAccountBusy) setDeleteAccountOpen(false); }}
+        title="Delete your Expensa account?"
+        subtitle="This permanently deletes your cloud account and associated financial records. Export anything you need first."
+      >
+        <div className="space-y-4">
+          <p className="text-[13px]" style={{ color: 'var(--muted)' }}>
+            Pending offline changes and this device’s cached account data will also be removed. This action cannot be undone.
+          </p>
+          <label className="block text-[13px]">
+            Type DELETE to confirm
+            <input
+              autoComplete="off"
+              value={deleteAccountText}
+              onChange={(event) => setDeleteAccountText(event.target.value)}
+              className="ledger-field mt-2"
+              disabled={deleteAccountBusy}
+            />
+          </label>
+          {deleteAccountError && <p role="alert" className="text-[13px]" style={{ color: 'var(--neg)' }}>{deleteAccountError}</p>}
+          <div className="flex justify-end gap-2">
+            <button type="button" className="ledger-btn-secondary" disabled={deleteAccountBusy} onClick={() => setDeleteAccountOpen(false)}>Cancel</button>
+            <button
+              type="button"
+              className="ledger-btn-primary"
+              style={{ background: 'var(--neg)' }}
+              disabled={deleteAccountBusy || deleteAccountText !== 'DELETE'}
+              onClick={() => void handleDeleteAccount()}
+            >
+              {deleteAccountBusy && <Loader2 size={14} className="animate-spin" />}
+              {deleteAccountBusy ? 'Deleting…' : 'Delete account'}
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

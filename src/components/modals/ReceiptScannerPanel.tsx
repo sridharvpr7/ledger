@@ -29,6 +29,11 @@ import {
 } from '../../lib/receiptScanner';
 import { newUuid } from '../../lib/supabaseRepo';
 import { CategoryPicker } from '../ui/CategoryPicker';
+import { NegativeBalanceConfirmModal } from './NegativeBalanceConfirmModal';
+import {
+  evaluateNegativeBalanceImpact,
+  type NegativeBalanceImpactItem,
+} from '../../lib/balancePolicy';
 import type { ExtractedReceiptData } from '../../types/ledger';
 
 export function ReceiptScannerPanel({
@@ -68,6 +73,7 @@ export function ReceiptScannerPanel({
   const [duplicateWarning, setDuplicateWarning] = useState(false);
   const [lowCategoryConfidence, setLowCategoryConfidence] = useState(false);
   const [savedTxId, setSavedTxId] = useState<string | null>(null);
+  const [negConfirm, setNegConfirm] = useState<NegativeBalanceImpactItem[] | null>(null);
 
   // Editable review fields
   const [merchant, setMerchant] = useState('');
@@ -232,7 +238,7 @@ export function ReceiptScannerPanel({
     setPreviewUrl(rotated);
   };
 
-  const handleConfirmSave = async () => {
+  const handleConfirmSave = async (skipNegativeCheck = false) => {
     if (submittingRef.current || processing || savedTxId) return;
     const numAmount = Number(amount);
     if (!Number.isFinite(numAmount) || numAmount <= 0 || numAmount > 999999999999.99) {
@@ -242,6 +248,16 @@ export function ReceiptScannerPanel({
     if (!walletId) {
       setError('Select a wallet.');
       return;
+    }
+
+    if (!skipNegativeCheck) {
+      const impact = evaluateNegativeBalanceImpact(data.wallets, [
+        { walletId, delta: -numAmount },
+      ]);
+      if (impact.requiresConfirmation) {
+        setNegConfirm(impact.affectedWallets);
+        return;
+      }
     }
 
     const cleanDescription = description.trim() || merchant.trim() || 'Receipt Expense';
@@ -268,6 +284,7 @@ export function ReceiptScannerPanel({
             categoryId: categoryId || undefined,
             walletId,
             memo: cleanMemo || undefined,
+            ...(skipNegativeCheck ? { allowNegative: true } : {}),
           },
         });
         if (res.error) {
@@ -285,16 +302,19 @@ export function ReceiptScannerPanel({
         return;
       }
 
-      addTransaction({
-        type: 'expense',
-        amount: numAmount,
-        description: cleanDescription,
-        categoryId: categoryId || undefined,
-        walletId,
-        occurredAt: `${date}T12:00:00`,
-        memo: cleanMemo || undefined,
-        receiptName: fileName,
-      });
+      addTransaction(
+        {
+          type: 'expense',
+          amount: numAmount,
+          description: cleanDescription,
+          categoryId: categoryId || undefined,
+          walletId,
+          occurredAt: `${date}T12:00:00`,
+          memo: cleanMemo || undefined,
+          receiptName: fileName,
+        },
+        { allowNegative: skipNegativeCheck },
+      );
       if (pendingReceiptId) {
         updateReceiptScanStatus(pendingReceiptId, 'confirmed');
       }
@@ -718,6 +738,17 @@ export function ReceiptScannerPanel({
           ))}
         </div>
       )}
+      <NegativeBalanceConfirmModal
+        open={Boolean(negConfirm)}
+        items={negConfirm ?? []}
+        masked={data.profile.maskAmounts}
+        actionLabel="receipt expense"
+        onCancel={() => setNegConfirm(null)}
+        onConfirm={() => {
+          setNegConfirm(null);
+          void handleConfirmSave(true);
+        }}
+      />
     </div>
   );
 }

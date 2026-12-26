@@ -1,11 +1,16 @@
 import { useState } from 'react';
-import { Calendar as CalendarIcon, CheckCircle2, Plus, Trash2 } from 'lucide-react';
+import { Calendar as CalendarIcon, CheckCircle2, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useLedger } from '../store/LedgerContext';
 import { formatDateShort, formatDayMonth, formatMoney } from '../lib/format';
 import { computeBillSummary } from '../lib/finance';
 import { CategoryIcon } from '../components/ui/CategoryIcon';
 import { Modal } from '../components/ui/Modal';
-import type { BillStatus } from '../types/ledger';
+import { NegativeBalanceConfirmModal } from '../components/modals/NegativeBalanceConfirmModal';
+import {
+  evaluateNegativeBalanceImpact,
+  type NegativeBalanceImpactItem,
+} from '../lib/balancePolicy';
+import type { Bill, BillStatus } from '../types/ledger';
 
 type BillFilter = 'all' | BillStatus;
 
@@ -18,7 +23,9 @@ export function BillsPage({
   onOpenAdd: () => void;
   onCloseAdd: () => void;
 }) {
-  const { data, addBill, markBillPaid, deleteBill } = useLedger();
+  const { data, addBill, updateBill, markBillPaid, deleteBill } = useLedger();
+  const [editing, setEditing] = useState<Bill | null>(null);
+  const [editError, setEditError] = useState('');
   const [filter, setFilter] = useState<BillFilter>('all');
 
   const [name, setName] = useState('');
@@ -26,6 +33,26 @@ export function BillsPage({
   const [dueDate, setDueDate] = useState('2026-12-28');
   const [walletId, setWalletId] = useState(data.wallets[0]?.id ?? '');
   const [error, setError] = useState<string | null>(null);
+  const [negConfirm, setNegConfirm] = useState<{
+    items: NegativeBalanceImpactItem[];
+    billId: string;
+  } | null>(null);
+
+  const handleRequestPayBill = (bill: Bill) => {
+    const targetWallet = bill.walletId
+      ? data.wallets.find((w) => w.id === bill.walletId)
+      : data.wallets[0];
+    if (targetWallet) {
+      const impact = evaluateNegativeBalanceImpact(data.wallets, [
+        { walletId: targetWallet.id, delta: -bill.amount },
+      ]);
+      if (impact.requiresConfirmation) {
+        setNegConfirm({ items: impact.affectedWallets, billId: bill.id });
+        return;
+      }
+    }
+    markBillPaid(bill.id);
+  };
 
   const currency = data.profile.currency;
   const masked = data.profile.maskAmounts;
@@ -174,9 +201,15 @@ export function BillsPage({
                       {formatMoney(bill.amount, currency, { masked })}
                     </span>
                     {bill.status !== 'paid' && (
+                      <button type="button" aria-label={`Edit ${bill.name}`} title="Edit bill"
+                        className="w-8 h-8 min-h-0 rounded-lg" onClick={() => { setEditing(bill); setEditError(''); }}>
+                        <Pencil size={14} />
+                      </button>
+                    )}
+                    {bill.status !== 'paid' && (
                       <button
                         type="button"
-                        onClick={() => markBillPaid(bill.id)}
+                        onClick={() => handleRequestPayBill(bill)}
                         aria-label={`Mark ${bill.name} as paid`}
                         title="Mark as paid"
                         className="w-8 h-8 min-h-0 rounded-lg"
@@ -251,6 +284,22 @@ export function BillsPage({
         </div>
       </div>
 
+      <Modal open={Boolean(editing)} onClose={() => setEditing(null)} title="Edit bill">
+        {editing && <form className="space-y-3" onSubmit={e => {
+          e.preventDefault();
+          if (updateBill(editing)) setEditing(null);
+          else setEditError('Enter a valid name and amount.');
+        }}>
+          <label className="block text-[12px]">Bill name<input className="ledger-field" value={editing.name}
+            onChange={e => setEditing({ ...editing, name: e.target.value })} /></label>
+          <label className="block text-[12px]">Amount<input className="ledger-field" type="number" step="0.01" min="0.01"
+            value={editing.amount} onChange={e => setEditing({ ...editing, amount: Number(e.target.value) })} /></label>
+          <label className="block text-[12px]">Due date<input className="ledger-field" type="date" required
+            value={editing.dueDate} onChange={e => setEditing({ ...editing, dueDate: e.target.value })} /></label>
+          {editError && <p role="alert">{editError}</p>}
+          <button className="ledger-btn-primary w-full" type="submit">Save bill</button>
+        </form>}
+      </Modal>
       <Modal open={addOpen} onClose={onCloseAdd} title="Add bill">
         <form onSubmit={handleAdd} className="space-y-4">
           <div>
@@ -316,6 +365,19 @@ export function BillsPage({
           </button>
         </form>
       </Modal>
+      <NegativeBalanceConfirmModal
+        open={Boolean(negConfirm)}
+        items={negConfirm?.items ?? []}
+        masked={masked}
+        actionLabel="bill payment"
+        onCancel={() => setNegConfirm(null)}
+        onConfirm={() => {
+          if (!negConfirm) return;
+          const id = negConfirm.billId;
+          setNegConfirm(null);
+          markBillPaid(id, { allowNegative: true });
+        }}
+      />
     </div>
   );
 }
