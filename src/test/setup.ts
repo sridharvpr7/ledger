@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom';
+import '@testing-library/jest-dom/vitest';
 
 // The test environment has no cross-tab Web Locks implementation.
 if (!navigator.locks) {
