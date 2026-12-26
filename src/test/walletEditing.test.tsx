@@ -349,7 +349,7 @@ describe('Telegram & Cloud Synchronization After Wallet Edit', () => {
     expect(parsedOld.mode).toBe('shorthand');
 
     // Verify act_confirm refreshes live wallet name from Supabase & /balance escapes wallet names
-    expect(webhookSrc).toContain('.from(\'wallets\')\r\n              .select(\'name\')');
+    expect(webhookSrc).toMatch(/\.from\('wallets'\)\s+\.select\('name'\)/);
     expect(webhookSrc).toContain('escapeTelegramHtml(String(w.name))');
   });
 
