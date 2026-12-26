@@ -51,10 +51,43 @@ Deno.serve(async (req) => {
 
     if (error) throw error;
 
+    // Load notification preferences before processing any due item. If this read fails,
+    // abort the run rather than sending reminders against unknown user preferences.
+    const dueUserIds = [...new Set((dueReminders ?? []).map((reminder) => reminder.user_id))];
+    const { data: profiles, error: profileError } = dueUserIds.length
+      ? await supabase
+          .from('profiles')
+          .select('id, reminders_enabled, bill_reminders')
+          .in('id', dueUserIds)
+      : { data: [], error: null };
+    if (profileError) throw profileError;
+
+    const preferencesByUser = new Map(
+      (profiles ?? []).map((profile) => [
+        profile.id as string,
+        {
+          remindersEnabled: profile.reminders_enabled !== false,
+          billReminders: profile.bill_reminders !== false,
+        },
+      ]),
+    );
+    const billReminderCategories = new Set([
+      'electricity_bill',
+      'water_bill',
+      'credit_card_payment',
+      'emi',
+      'subscription_renewal',
+    ]);
+
     let processed = 0;
     let pushSent = 0;
 
     for (const r of dueReminders ?? []) {
+      const preferences = preferencesByUser.get(r.user_id as string);
+      // Missing profile/preferences are treated conservatively: no delivery.
+      if (!preferences || !preferences.remindersEnabled) continue;
+      if (billReminderCategories.has(r.category) && !preferences.billReminders) continue;
+
       const scheduledFor = r.next_trigger_at ?? nowIso;
 
       // 1. In-app notification with deduplication via unique constraint
