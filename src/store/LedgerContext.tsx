@@ -34,6 +34,7 @@ import {
   syncWalletBalance,
 } from '../lib/supabaseRepo';
 import { parseLedgerBackupJSON } from '../lib/backup';
+import { toMonthKey } from '../lib/format';
 import {
   buildWalletUpdatePayload,
   validateWalletInput,
@@ -211,7 +212,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     }
     return data.profile.startupScreen || 'overview';
   });
-  const [selectedMonth, setSelectedMonth] = useState<string>('2026-12');
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => toMonthKey(new Date()));
   const [isLocked, setIsLocked] = useState<boolean>(() => Boolean(data.profile.pinEnabled));
   const [loading, setLoading] = useState<boolean>(false);
   const [authRestoring, setAuthRestoring] = useState<boolean>(() => Boolean(supabase));
