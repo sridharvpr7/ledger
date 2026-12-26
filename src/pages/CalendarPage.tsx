@@ -4,10 +4,13 @@ import { useLedger } from '../store/LedgerContext';
 import { formatDayMonth, formatMoney, formatMonthLabel, formatTimeShort } from '../lib/format';
 import { computeMonthlySummary } from '../lib/finance';
 import { CategoryIcon } from '../components/ui/CategoryIcon';
+import { getInitialSelectedCalendarDay } from '../lib/calendar';
 
 export function CalendarPage() {
   const { data, selectedMonth, setSelectedMonth, setRoute } = useLedger();
-  const [selectedDay, setSelectedDay] = useState<number>(23);
+  const [selectedDay, setSelectedDay] = useState<number>(() =>
+    getInitialSelectedCalendarDay(selectedMonth),
+  );
 
   const currency = data.profile.currency;
   const masked = data.profile.maskAmounts;
@@ -21,7 +24,7 @@ export function CalendarPage() {
     const d = new Date(year, month - 1 + delta, 1);
     const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
     setSelectedMonth(key);
-    setSelectedDay(1);
+    setSelectedDay(getInitialSelectedCalendarDay(key));
   };
 
   const dayItems = useMemo(() => {
