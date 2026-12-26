@@ -12,6 +12,7 @@ import {
 } from '../lib/finance';
 import { answerLedgerQuestion, generateInsights } from '../lib/aiInsights';
 import { exportLedgerJSON, exportTransactionsCSV, parseLedgerBackupJSON } from '../lib/backup';
+import { getInitialSelectedCalendarDay } from '../lib/calendar';
 
 describe('LEDGER financial calculations', () => {
   const demo = createDemoDataset();
@@ -97,5 +98,20 @@ describe('LEDGER financial calculations', () => {
     const csv = exportTransactionsCSV(demo);
     expect(csv).toContain('Swiggy');
     expect(csv).toContain('Freelance payment');
+  });
+});
+
+
+describe('calendar selected day', () => {
+  it('selects today when opening the current local month', () => {
+    expect(getInitialSelectedCalendarDay('2026-12', new Date(2026, 11, 26, 12))).toBe(26);
+  });
+
+  it('selects the first day when opening a different month', () => {
+    expect(getInitialSelectedCalendarDay('2026-11', new Date(2026, 11, 26, 12))).toBe(1);
+  });
+
+  it('falls back safely for an invalid month key', () => {
+    expect(getInitialSelectedCalendarDay('2026-13', new Date(2026, 11, 26, 12))).toBe(26);
   });
 });
